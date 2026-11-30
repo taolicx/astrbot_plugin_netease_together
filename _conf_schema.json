@@ -1,0 +1,179 @@
+{
+  "cookie": {
+    "description": "网易云登录 Cookie",
+    "type": "text",
+    "secret": true,
+    "default": "",
+    "hint": "浏览器登录 music.163.com → F12 → Application → Cookies，复制 MUSIC_U 和 __csrf，拼成「MUSIC_U=...; __csrf=...」。也可以不填，改用「/ncm 扫码」或「/ncm 登录 手机号 密码」。"
+  },
+  "default_room_id": {
+    "description": "默认一起听房间号",
+    "type": "string",
+    "default": "",
+    "hint": "可留空；执行过「/一起听 加入」后会自动记住。"
+  },
+  "admins": {
+    "description": "额外授权账号（手动填写）",
+    "type": "list",
+    "default": [],
+    "hint": "如果你不想改 AstrBot 全局 admins_id，就直接把自己的账号 ID 填这里，一行一个。填了这些 ID 的人等于超级管理员。"
+  },
+  "write_admin_only": {
+    "description": "兼容旧版本保留；写操作始终仅管理员可用",
+    "type": "bool",
+    "default": true,
+    "hint": "保留旧配置兼容。所有会修改网易云账号或一起听房间的操作固定要求管理员权限。"
+  },
+  "max_search": {
+    "description": "单次搜索结果条数",
+    "type": "int",
+    "default": 8,
+    "slider": {
+      "min": 3,
+      "max": 20,
+      "step": 1
+    }
+  },
+  "request_timeout": {
+    "description": "网易云接口超时（秒）",
+    "type": "int",
+    "default": 12,
+    "slider": {
+      "min": 5,
+      "max": 30,
+      "step": 1
+    }
+  },
+  "qr_timeout": {
+    "description": "扫码登录等待时长（秒）",
+    "type": "int",
+    "default": 120,
+    "slider": {
+      "min": 30,
+      "max": 300,
+      "step": 10
+    }
+  },
+  "enable_llm_tools": {
+    "description": "注册 LLM 工具",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，大模型可以调用搜索歌词和房间控制工具；账号私有信息仅管理员可读，写操作始终仅管理员可用。"
+  },
+  "auto_watch": {
+    "description": "自动陪听播报",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后后台轮询房间，换歌时向「/一起听 订阅」过的会话推送歌名和第一句歌词。"
+  },
+  "inject_room_context": {
+    "description": "把一起听实时状态注入对话上下文",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后每轮对话前会把「现在放什么歌、到第几秒、谁在陪你听」写进模型上下文，用户随口说「这首不错」「切了吧」时模型不用调工具也知道在说什么。10 秒缓存，不会每条消息都请求接口。"
+  },
+  "http_proxy": {
+    "description": "HTTP 代理（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "落地机/VPS 常见用法：http://127.0.0.1:7890。留空直连。"
+  },
+  "join_sync_progress": {
+    "description": "进房后对齐播放进度",
+    "type": "bool",
+    "default": true,
+    "hint": "对方已经播到 1:55，你手机进房却从 0:00 开始，会差一句歌词。开启后进房立刻报一条 GOTO 把进度对齐到房间当前位置。"
+  },
+  "host_auto_advance": {
+    "description": "房主模式下自动播下一首",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，建议保持关闭。实测：对方在手机上按暂停，服务端 playCommand 仍然是 PLAY（暂停是纯本地操作、不上报），机器人按本地时钟推进就会在人家暂停时偷偷切歌。手机自己会一首首放下去，不需要机器人代劳。"
+  },
+  "room_max_age": {
+    "description": "空房间最长等待时间（秒）",
+    "type": "int",
+    "default": 1680,
+    "hint": "实测（2026-11）：房间里有人一起听时，房间能一直活下去，30 分钟不是上限；只有自己一个人挂着的空房间才会在第 30 分钟整被服务端清掉，心跳救不了。所以这个值只对「空房间」生效：到点且没人进，就换一个新链接。有人在听时不会换房。填 0 关闭自动换房。"
+  },
+  "auto_recreate_room": {
+    "description": "房间被服务端结束后自动重建",
+    "type": "bool",
+    "default": true,
+    "hint": "一起听房间有寿命上限，心跳停超过 30 秒或被别的设备顶掉就会结束。打开后会自动重建一个新房间，并把新链接推给订阅者（旧房间的人会被踢，需要点新链接）。"
+  },
+  "auto_watch_interval": {
+    "description": "自动陪听轮询间隔（秒）",
+    "type": "int",
+    "default": 25,
+    "slider": {
+      "min": 15,
+      "max": 300,
+      "step": 5
+    },
+    "hint": "不要太频繁，网易云对高频轮询有风控。"
+  },
+  "heartbeat_interval": {
+    "description": "自建房间心跳间隔（秒）",
+    "type": "int",
+    "default": 3,
+    "slider": {
+      "min": 2,
+      "max": 10,
+      "step": 1
+    },
+    "hint": "「/一起听 建房」后维持房间用的心跳，3 秒是官方客户端的默认值；调大房间可能被判失活，调小纯属浪费请求。"
+  },
+  "client_appver": {
+    "description": "伪装客户端版本（appver）",
+    "type": "string",
+    "default": "9.6.32",
+    "hint": "官方 App 进房时会校验房间里另一方的版本，太低就弹「对方当前版本较低，需升级至最新版本才可以一起听歌」。哪天又出现这句，把这里改成 App Store / 应用商店里网易云的当前版本号即可，不用改代码。"
+  },
+  "client_versioncode": {
+    "description": "伪装客户端 build 号（versioncode）",
+    "type": "string",
+    "default": "906320",
+    "hint": "跟着 appver 一起填，一般是版本号的数字拼接，例如 9.6.32 → 906320。"
+  },
+  "client_osver": {
+    "description": "伪装系统版本（osver）",
+    "type": "string",
+    "default": "18.2",
+    "hint": "iOS 系统版本号，和 appver 一起构成 UA。一般不用改。"
+  },
+  "client_path": {
+    "description": "本机网易云客户端路径（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "只有需要「/一起听 建房」时才用。macOS 填 /Applications/NeteaseMusic.app，Windows 填 cloudmusic.exe 全路径。留空则只能作为被邀请方进房。"
+  },
+  "cdp_port": {
+    "description": "客户端调试端口",
+    "type": "int",
+    "default": 9222
+  },
+  "node_path": {
+    "description": "Node.js 路径",
+    "type": "string",
+    "default": "node",
+    "hint": "CDP 调用需要一个 ≥22 的 Node（要全局 WebSocket）。只走 HTTP 模式时可以不装。"
+  },
+  "together_card_app": {
+    "type": "string",
+    "description": "一起听邀请卡片模板",
+    "default": "com.tencent.structmsg",
+    "hint": "默认 com.tencent.structmsg。若手机只显示「发送者版本过低」，可改成 com.tencent.music.lua"
+  },
+  "card_mode": {
+    "type": "string",
+    "description": "一起听邀请卡片形式",
+    "default": "image",
+    "options": [
+      "image",
+      "json",
+      "both"
+    ],
+    "hint": "image=图片卡(封面+二维码，最稳)；json=ark 卡片(部分客户端报「发送者版本过低」)；both=两种都发"
+  }
+}

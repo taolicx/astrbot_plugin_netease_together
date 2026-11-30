@@ -1,0 +1,14 @@
+name: astrbot-netease-together
+services:
+  astrbot:
+    image: soulter/astrbot:latest
+    container_name: astrbot
+    restart: unless-stopped
+    ports:
+      - "6185:6185"
+    volumes:
+      - ./data:/AstrBot/data
+      # 插件直接挂进去，改代码不用重装
+      - ./astrbot_plugin_netease_together:/AstrBot/data/plugins/astrbot_plugin_netease_together
+    environment:
+      - TZ=Asia/Shanghai
