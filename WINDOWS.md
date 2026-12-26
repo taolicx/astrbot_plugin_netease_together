@@ -5,7 +5,7 @@
 ## 安装或更新
 
 1. 在 AstrBot 后台停用旧插件。保留原 AstrBot 数据目录和插件名，不要同时运行两个版本。
-2. 下载 [v2.4.1 源码 ZIP](https://github.com/taolicx/astrbot_plugin_netease_together/archive/refs/tags/v2.4.1.zip)，私有仓库需要先登录。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
+2. 下载 [v2.5.0 源码 ZIP](https://github.com/taolicx/astrbot_plugin_netease_together/archive/refs/tags/v2.5.0.zip)，私有仓库需要先登录。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
 3. 使用启动 AstrBot 的同一个 Python 安装依赖。以下示例假定为源码部署，路径请换成实际目录。整合包用它自带的依赖管理入口或解释器。
 
 ```powershell
@@ -16,7 +16,30 @@ Set-Location 'D:\AstrBot'
 
 4. 在 WebUI 启用插件。管理员私聊依次发送 `/ncm 扫码`、`/ncm 状态`、`/一起听 诊断`、`/一起听 建房`。另一账号用手机进房后播放一首歌，约两轮采样后查 `/一起听 记忆`。升级旧房间的操作见 [README](README.md)。
 
-从 v2.4.0 升级时继续使用原数据目录。若使用 AstrBotLauncher，保留启动器的现有启动方式，避免重复注册任务。管理员私聊的 `/一起听 诊断` 会报告是否检测到聊天室编号。当前版本的 AI 陪听消息仍在绑定会话中发送，无需安装聊天 SDK。
+从 v2.4.x 升级时保留原数据目录。AstrBotLauncher 沿用已有启动方式。没有开启原生聊天时，插件仍可使用原来的 HTTP 一起听与 QQ 陪听。
+
+## 安装网易云原生聊天
+
+适用于 Windows Server 2019 或以上 x64，使用系统的 PowerShell 5.1 或 PowerShell 7、`tar.exe`。无需另装网易云桌面客户端，无需开放入站端口。首次安装前请先停用旧插件，使用可写入插件目录的账号。
+
+1. 解压或通过 AstrBot 上传插件后，进入插件的 `native_chat` 目录。以该目录为工作目录打开 PowerShell，运行以下两行。
+
+```powershell
+.\install-windows.ps1
+.\install-windows.ps1 -CheckOnly
+```
+
+脚本从 nodejs.org 下载并校验 Node.js 22.24.0 x64 压缩包，用锁定依赖安装 node-nim 10.10.13，再由其官方下载器获取 Windows 原生 SDK。安装位置为当前目录的 `runtime` 和 `node_modules`。已有系统 Node.js、PATH 和开机任务不变。检查成功会显示 `SDK initialized offline`。如网络受限，可在另一台可联网的 Windows x64 机器安装，再复制完整的 `native_chat` 目录。已有对应官方压缩包时可传入 `-NodeArchive 'D:\Downloads\node-v22.24.0-win-x64.zip'`。覆盖升级若丢失组件请重跑安装脚本。
+
+2. 在 AstrBot 启用插件。管理员私聊先发 `/一起听 聊天 自检`，再发 `/一起听 聊天 网易云` 或 `/一起听 聊天 双通道`。默认保持 QQ，插件不会因安装组件就开始读写房间消息。
+3. 机器人和手机各用一个网易云账号进同一好友房间。等一次成员检查，再发 `/一起听 聊天 状态`。连接完成后，在 App 聊天框发「状态」「你喜欢这首歌吗」「下一首想听 歌名」。发送状态有回复、模型可以聊天、队列更新分别验证三个环节。
+4. 要停用原生聊天，管理员私聊发 `/一起听 聊天 QQ`。卸载、登出与换房也会停止旧进程。
+
+### 排查
+
+- SDK 初始化失败时检查 VC++ x64 运行库、运行账号读写权限和网络，确认能访问 nodejs.org、registry.npmjs.org 和网易云信下载服务。指定可执行文件请用 `chat_node_path`，不要填目录。SDK 使用自己的网络连接。
+- 卡在等待状态时，检查两人是否在同一个好友房间、`chat_peer_ids` 是否填了正确的网易云用户 ID，以及 `/一起听 诊断` 是否能检测到聊天室编号。确认系统时间准确。进房失败会退避重试，也可手动发 `/一起听 聊天 重连`。
+- 「状态」能回复但闲聊没回复时，检查绑定会话的模型设置、`chat_auto_reply` 和诊断中的消息计数。切换到 QQ 不会自动补发曾经未确认的房间文字。
 
 ## 服务账号和字体
 

@@ -7,3 +7,7 @@ venv/
 .env.*
 !.env.example
 *.zip
+
+node_modules/
+native_chat/runtime/
+native_chat/*.log

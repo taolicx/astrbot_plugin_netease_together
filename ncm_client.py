@@ -2,7 +2,7 @@
 
 设计原则：
 - 只依赖 ``aiohttp`` 与标准库，不引入任何加密/签名实现，方便在 Docker / VPS 里跑。
-- 一律走 ``https://music.163.com`` 的公开 web 接口（就是网页版自己在用的那套）。
+- 使用网易云音乐 HTTPS 接口。聊天室凭据只用于当前已登录账号的房间。
 - 登录态只认 ``MUSIC_U``；写操作再需要 ``__csrf``，从 Cookie 里直接取。
 - 所有需要登录的接口在没有 Cookie 时抛 :class:`NcmAuthRequired`，由上层转成人话。
 
@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import re
+import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -554,6 +555,7 @@ class NcmClient:
         json_body: Any = None,
         referer: str = "",
         allow_redirects: bool = True,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Any, str, List[str]]:
         url = path if path.startswith("http") else (self.base + path)
         session = await self._get_session()
@@ -577,7 +579,7 @@ class NcmClient:
                 url,
                 params=params,
                 data=data,
-                headers=self._headers(referer, content_type),
+                headers=headers or self._headers(referer, content_type),
                 allow_redirects=allow_redirects,
                 **({"proxy": self.proxy} if self.proxy else {}),
             ) as resp:
@@ -1346,6 +1348,39 @@ class NcmClient:
         return {"songId": str(song_id), "liked": like}
 
     # -- 一起听 ------------------------------------------------------------ #
+    async def room_im_login(self) -> Dict[str, str]:
+        """取当前登录账号的云信临时凭据，不持久化、不跟随重定向。"""
+        self._require_login("房间聊天")
+        # 仅本次 IM 请求使用桌面客户端协议字段。保留原账号会话，不改动播放和登录通道。
+        now = int(time.time() * 1000)
+        fields = {
+            "osver": "15.5", "os": "osx", "appver": "3.1.10.5100", "channel": "netease",
+            "versioncode": "140", "buildver": str(now // 1000), "resolution": "1920x1080",
+            "requestId": f"{now}_{secrets.randbelow(1000):04d}",
+        }
+        reserved = {k.lower() for k in fields}
+        jar = {k: v for k, v in cookie_jar(self.cookie).items() if k.lower() not in reserved}
+        headers = {
+            "Accept": "application/json", "Accept-Language": "zh-CN,zh;q=0.9",
+            "Cookie": cookie_string({**jar, **fields}),
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        }
+        status, payload, _, _ = await self._request(
+            "GET", "https://interface3.music.163.com/api/middle/im/token/get",
+            params={"bizName": "music_listenTogether"}, allow_redirects=False, headers=headers,
+        )
+        _check_http(status, "房间聊天")
+        if not isinstance(payload, dict):
+            raise NcmError("聊天室登录响应异常。")
+        _check_result(payload, "房间聊天")
+        data = payload.get("data")
+        if not isinstance(data, dict) or not data.get("accId") or not isinstance(
+            data.get("token"), str
+        ) or not data["token"].strip():
+            raise NcmError("未获得聊天室登录信息。")
+        return {"accId": str(data["accId"]), "token": data["token"]}
+
     async def together_status(self) -> Dict[str, Any]:
         """当前账号是否在房间里：``{"inRoom": bool, "roomInfo": {...}}``。"""
         self._require_login("一起听")
@@ -1354,6 +1389,10 @@ class NcmClient:
         payload = data.get("data")
         active = payload.get("inRoom") if isinstance(payload, dict) else None
         info = payload.get("roomInfo") if isinstance(payload, dict) else None
+        if isinstance(info, dict):
+            for field in ("roomId", "chatRoomId"):
+                if not info.get(field) and payload.get(field):
+                    info = {**info, field: payload[field]}
         if info is None:
             info = {}
         if (
@@ -1479,7 +1518,7 @@ class NcmClient:
         return {
             "room_id": str(room.get("roomId") or ""),
             "creator_id": str(room.get("creatorId") or ""),
-            "chat_room_id": str(room.get("chatRoomId") or ""),
+            "chat_room_id": str(room.get("chatRoomId") or payload.get("chatRoomId") or ""),
             "type": str(payload.get("type") or ""),
             "already_in_room": str(payload.get("type") or "") == "ALREADY_IN_ROOM",
             "raw": data,

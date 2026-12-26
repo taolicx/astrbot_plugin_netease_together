@@ -161,6 +161,7 @@ TOGETHER_ALIASES = {
     "card": {"卡片", "card", "邀请卡片", "发卡片"},
     "create": {"建房", "创建房间", "create", "开房"},
     "invite": {"邀请", "invite"},
+    "native": {"聊天", "聊天室", "聊天渠道"},
     "diagnose": {"诊断", "检查", "自检", "diagnose", "doctor"},
     "link": {"链接", "分享", "link", "share"},
     "takeover": {"接管", "takeover", "认领"},
@@ -1274,6 +1275,17 @@ class NeteaseTogetherPlugin(Star, Runtime):
         if sub == "help":
             yield event.plain_result(render.help_text())
             return
+        if sub == "native":
+            if not self._private_admin(event):
+                yield event.plain_result("聊天渠道仅限管理员私聊设置。")
+                return
+            if tail.strip() in ("", "状态", "自检"):
+                result = await self._native.command(tail)
+            else:
+                async with self._room_lock:
+                    result = await self._native.command(tail)
+            yield event.plain_result(result)
+            return
         if sub == "memory":
             if not self._is_admin(event) or (not self._private_admin(event) and self._owner != origin(event)):
                 yield event.plain_result("仅管理员在绑定会话或私聊中可用。")
@@ -2010,8 +2022,8 @@ class NeteaseTogetherPlugin(Star, Runtime):
 
     async def _tg_diagnose(self, event: AstrMessageEvent):
         """/一起听 诊断：把「登录 / eapi 通道 / 房间」三层分开报，省得猜。"""
-        lines = [f"网易云一起听 v2.4.1 · {sys.platform} · Python {sys.version.split()[0]}",
-                 card_render.self_check(),
+        lines = [f"网易云一起听 v2.5.0 · {sys.platform} · Python {sys.version.split()[0]}",
+                 card_render.self_check(), self._native.status(),
                  "后台维护：" + ("运行中" if self._watch_task and not self._watch_task.done() else "未启动"),
                  "心跳：" + ("运行中" if self.engine._host_task and not self.engine._host_task.done() else "未启动"),
                  "会话：" + ("已绑定" if self._owner else "未绑定")]
@@ -2062,7 +2074,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
             if not chat_id and current["roomId"] == self.engine.host_room_id:
                 chat_id = self.engine.host_state().get("chatRoomId")
             detected = str(chat_id or "").strip() not in ("", "0", "-1")
-            lines.append("房间聊天室：{}，未接入消息收发。".format(
+            lines.append("房间聊天室：{}。".format(
                 "检测到聊天室编号" if detected else "未返回聊天室编号"
             ))
         elif current is not None:

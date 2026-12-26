@@ -87,6 +87,7 @@ class TogetherEngine:
         self.status_sync_interval = 15.0
         self._last_status_sync = 0.0
         self._last_presence: Dict[str, Any] = {}
+        self._joined_chat = ("", "")
         self._nicks: Dict[str, str] = {}  # uid -> 昵称，presence 见过就记住
         # 进房后把播放进度对齐到房间当前位置（手机端默认从 0:00 开始，会差一句歌词）
         self.join_sync_progress = True
@@ -145,6 +146,10 @@ class TogetherEngine:
         if self.is_host:
             raise TogetherError("请先退出自建房间。")
         data = await self.client.together_accept(room_id, inviter_id)
+        payload = data.get("data") or data
+        joined = payload.get("roomInfo") or {}
+        self._joined_chat = (str(joined.get("roomId") or room_id),
+                             str(joined.get("chatRoomId") or payload.get("chatRoomId") or ""))
         self._host_dead = self._idle_closed = False
         # 接受后立刻读一次快照，确认真的进房了
         snapshot = await self.snapshot(room_id)
@@ -552,6 +557,8 @@ class TogetherEngine:
             return {"unknown": True}
         room = (data or {}).get("data") if isinstance((data or {}).get("data"), dict) else (data or {})
         room_info = (room or {}).get("roomInfo") or {}
+        if room.get("inRoom") is False or not isinstance(room_info, dict):
+            return {"unknown": True}
         if not isinstance(room_info.get("roomUsers"), list) or not room_info["roomUsers"]:
             return {"unknown": True}
         expected = self.host_room_id or (snapshot or {}).get("roomId")
@@ -571,6 +578,10 @@ class TogetherEngine:
                 self._nicks[u["userId"]] = u["nickname"]  # 记住昵称，别把裸 ID 显示出去
         me = str((self._host or {}).get("creatorId") or "") or str(self._uid or "")
         partner = next((u for u in users if u["userId"] and u["userId"] != me), None)
+        info["roomId"] = str(room_info.get("roomId") or room.get("roomId") or "")
+        info["chatRoomId"] = str(room_info.get("chatRoomId") or room.get("chatRoomId") or "")
+        if not info["chatRoomId"] and not self.is_host and self._joined_chat[0] == info["roomId"]:
+            info["chatRoomId"] = self._joined_chat[1]
         info["users"] = users
         info["memberCount"] = len(users) or (1 if snapshot else 0)
         info["roomStatus"] = str((room or {}).get("status") or "")
@@ -683,6 +694,7 @@ class TogetherEngine:
         song_id: str = "",
         position: int = 0,
         mode: str = "",
+        *, can_commit=None,
     ) -> Dict[str, Any]:
         """改房间歌单：删歌 / 清空 / 挪位 / 换播放模式。
 
@@ -723,7 +735,10 @@ class TogetherEngine:
                 raise TogetherError("要插哪首？给我歌曲 ID。")
             # 已经在列表里就先摘掉，避免出现两个同 ID 导致 GOTO 定位到旧的
             target_ids = [x for x in ids if x != sid]
-            cur = int(snapshot.get("index") or 0)
+            current_id = str(snapshot.get("songId") or "")
+            if current_id == sid:
+                return {"ids": ids, "snapshot": snapshot, "playMode": play_mode}
+            cur = target_ids.index(current_id) if current_id in target_ids else int(snapshot.get("index") or 0)
             pos = int(position or 0)
             if pos <= 0:
                 # 默认插到当前这首后面：当前是 0-based cur，插到 1-based cur+2
@@ -768,6 +783,8 @@ class TogetherEngine:
             "randomList": target_ids,
             "displayList": target_ids,
         }
+        if can_commit is not None and not await can_commit(snapshot):
+            raise TogetherError("共同播放状态已变化，未修改队列。")
         await self.client.together_report_list(room_id, command)
         self._room_meta = None
         await asyncio.sleep(1.2)
@@ -1104,6 +1121,7 @@ class TogetherEngine:
             self._host = None
         self._host_dead = self._idle_closed = False
         self._clock.pop(room_id, None)
+        self._joined_chat = ("", "")
         return data
 
     # -- 房主模式：纯 HTTP 自己建房 ---------------------------------------- #

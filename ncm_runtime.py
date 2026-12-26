@@ -14,11 +14,13 @@ try:
     from .ncm_client import NcmClient, NcmError
     from .together import TogetherEngine, TogetherError
     from .ncm_companion import Companion
+    from .ncm_room_chat import RoomChat, MODES
     from . import card_render
 except ImportError:
     from ncm_client import NcmClient, NcmError
     from together import TogetherEngine, TogetherError
     from ncm_companion import Companion
+    from ncm_room_chat import RoomChat, MODES
     import card_render
 
 
@@ -43,6 +45,7 @@ class Runtime:
         self._failures = self._misses = 0
         self._last_song = ""
         self._comp = Companion(self)
+        self._native = RoomChat(self)
         self._lease = None
         self._media = None
         self.client = self._client()
@@ -158,6 +161,9 @@ class Runtime:
             return
         cleared = await self.get_kv_data("cookie_cleared", False)
         self._claim()
+        if not hasattr(self.cfg, "save_config"):
+            mode = await self._kv_get("chat_channel", self._native.mode)
+            self._native.mode = MODES.get(mode, "QQ")
         if not cleared:
             cookie = (
                 await self._kv_get("cookie", "")
@@ -187,6 +193,7 @@ class Runtime:
     async def _shutdown(self):
         await self._cancel("_qr_task")
         await self._cancel("_watch_task")
+        await self._native.stop()
         await self._comp.stop()
         await self.engine.stop_host_loop()
         await self._kv_set("ncm_host_state", self.engine.export_state())
@@ -200,6 +207,7 @@ class Runtime:
         if not owner:
             raise TogetherError("无法识别会话。")
         if owner != self._owner or room != self._room_id:
+            await self._native.stop()
             await self._comp.stop()
             self._broadcast_after = 0
             self._last_song = ""
@@ -220,6 +228,7 @@ class Runtime:
         await self._persist_host()
 
     async def _forget_room(self):
+        await self._native.stop()
         await self._comp.stop()
         self._room_id = self._owner = self._last_song = ""
         self._ctx_cache = self._last_action = None
@@ -254,6 +263,7 @@ class Runtime:
         # 先立登出标记，避免写入中断后旧配置复活。
         async with self._room_lock:
             await self.put_kv_data("cookie_cleared", True)
+            await self._native.stop()
             await self._comp.stop()
             await self.engine.stop_host_loop()
             await self.client.close()
@@ -408,6 +418,7 @@ class Runtime:
         self._room_id = info["roomId"]
         self._ctx_cache = None
         self._last_song = ""
+        await self._native.stop()
         await self._comp.stop()
         await self._kv_set("room_id", self._room_id)
         await self._persist_host()
@@ -431,6 +442,7 @@ class Runtime:
                     self._notified = True
                 self._auth_check = time.monotonic() + 300
                 self._invalid = True
+                await self._native.stop("网易云登录失效")
                 self._comp.suspend()
             else:
                 saved_uid = await self._kv_get("room_account", "")
@@ -444,6 +456,7 @@ class Runtime:
         if getattr(self, "_invalid", False):
             return
         if engine.host_lost:
+            await self._native.stop()
             await self._recover()
             return
         room = self._room_id
@@ -465,6 +478,7 @@ class Runtime:
             current = await engine.current_room()
             if not current["inRoom"] or current["roomId"] != room:
                 self._misses += 1
+                await self._native.stop("等待确认房间")
                 self._comp.suspend()
                 if self._misses >= 3:
                     owner = self._owner
@@ -485,6 +499,8 @@ class Runtime:
         presence = await engine.presence(snap)
         prev = self._comp.peer
         await self._comp.observe(snap, presence)
+        if self._native.enabled:
+            await self._native.sync(presence)
         if prev != self._comp.peer:
             self._ctx_cache = None
             if not self._c("companion_enabled", True):
@@ -514,6 +530,7 @@ class Runtime:
                 self._failures = 0
             except Exception as exc:
                 self._comp.suspend()
+                await self._native.stop("房间维护待重试")
                 self._failures = min(self._failures + 1, 5)
                 delay = min(180, delay * (2**self._failures))
                 logger.warning(

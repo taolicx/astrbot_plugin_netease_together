@@ -284,5 +284,40 @@
     "type": "bool",
     "default": true,
     "hint": "关闭后使用播放状态文本回复。"
+  },
+  "chat_channel": {
+    "description": "AI 陪听渠道",
+    "type": "string",
+    "options": [
+      "QQ",
+      "网易云",
+      "双通道"
+    ],
+    "default": "QQ",
+    "hint": "QQ 表示绑定的 AstrBot 会话。网易云和双通道会连接房间，接收听友文字。双通道仅同步主动陪听，不转发私聊。"
+  },
+  "chat_auto_reply": {
+    "description": "在网易云房间自动回复听友",
+    "type": "bool",
+    "default": true,
+    "hint": "仅原生聊天开启时生效。会把听友文字、当前曲目和已开启的共同记忆摘要发给会话模型，聊天原文不会写入插件记忆。"
+  },
+  "chat_allow_control": {
+    "description": "允许房间内点歌和播放控制",
+    "type": "bool",
+    "default": true,
+    "hint": "限已核实的当前双人房听友，可点歌、切歌、暂停和请求 AI 选歌。不开放账号或房间管理操作。"
+  },
+  "chat_peer_ids": {
+    "description": "允许参与房间聊天的网易云用户 ID",
+    "type": "list",
+    "default": [],
+    "hint": "留空允许当前双人房的另一人。配置后仅与列表中指定的听友连接。"
+  },
+  "chat_node_path": {
+    "description": "聊天室 Node.js 22 路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空优先使用 native_chat/runtime/node.exe，其次查找系统 node。可指定 node.exe 的绝对路径。"
   }
 }
