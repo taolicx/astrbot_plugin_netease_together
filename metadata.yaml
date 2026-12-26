@@ -1,11 +1,9 @@
 name: astrbot_plugin_netease_together
 display_name: 网易云一起听
-short_desc: 让机器人真正进入网易云「一起听」房间：共享歌单、加歌切歌、报出此刻唱到哪一句。
+short_desc: 在网易云一起听房间和机器人分享音乐，记录共同听歌时光。
 desc: >
-  纯 HTTP 实现，不需要桌面客户端，Linux 服务器上直接跑。
-  机器人作为房间里的另一位参与者：读取房间歌单与播放进度、加歌、插播到下一首、切歌、暂停继续，
-  并能准确报出「此刻唱到哪一句」；同时提供搜索、歌词、评论、私信、歌单、
-  每日推荐、热搜榜、榜单、改昵称签名、建歌单、退出房间、扫码登录等账号能力，共 32 个 LLM 工具，建房自动发邀请图片卡（封面+二维码）。
-version: v2.3.3
+  支持 Windows Server 和 Linux 无桌面建房、扫码登录、房间恢复与会话授权。
+  支持 AI 主动陪听、选歌、共同记忆、日报周报及可选私密歌单同步。
+version: v2.4.0
 author: YG
-repo: https://github.com/zbqbbm/netease-listen-together-mcp
+repo: https://github.com/taolicx/astrbot_plugin_netease_together

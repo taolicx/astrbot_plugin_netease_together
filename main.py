@@ -13,7 +13,7 @@ CDP 只作为本机可选能力保留，用来建房 / 发原生邀请。）
 设计要点
 --------
 - 所有网络请求异步（aiohttp），不阻塞 AstrBot 事件循环。
-- Cookie 支持三种来源：配置项 > KV（扫码/手机登录后写入）> 环境变量 ``NETEASE_COOKIE``。
+- Cookie 支持三种来源：KV（扫码/手机登录后写入）> 配置项> 环境变量 ``NETEASE_COOKIE``。
 - 一起听只走 HTTP，声音由房间里保持活跃的手机客户端播放；纯 HTTP 端不进声音链路。
 """
 
@@ -24,7 +24,8 @@ import json
 import os
 import re
 import sys
-import tempfile
+import inspect
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,19 +37,19 @@ from astrbot.api import AstrBotConfig, logger  # noqa: E402
 from astrbot.api.event import AstrMessageEvent, filter  # noqa: E402
 from astrbot.api.star import Context, Star  # noqa: E402
 
-try:  # 组件在不同版本里的位置有小差异
-    from astrbot.api.message_components import Image, Json, Plain
-except Exception:  # pragma: no cover
-    # 三个都要兜住：只兜 Plain 会让后面用到 Image/Json 的地方直接 NameError
-    Image = None  # type: ignore
-    Json = None  # type: ignore
-    Plain = None  # type: ignore
+try:
+    from astrbot.api.message_components import Image, Plain
+except ImportError:
+    Image = Plain = None
+try:
+    from astrbot.api.message_components import Json
+except ImportError:
+    Json = None
 
 _RAW_JSON_READY = False
 
 try:
     import json as _json_mod
-    from astrbot.api.message_components import Json as _JsonBase
     import astrbot.core.message.components as _mc_mod
 
     class TogetherCard(_mc_mod.Json):  # type: ignore[misc]
@@ -78,7 +79,6 @@ except Exception:  # pragma: no cover
 try:
     from .ncm_client import (  # noqa: F401
         NcmAuthRequired,
-        NcmClient,
         NcmError,
         artist_text,
         duration_text,
@@ -90,16 +90,17 @@ try:
         artist_matches,
     )
     from . import card_render
+    from .ncm_runtime import Runtime, origin
     from . import render
-    from .together import TogetherEngine, TogetherError
+    from .together import TogetherError
     from .cdp_bridge import CdpBridge, CdpError
 except ImportError:  # 兜底：插件目录被当作独立模块加载
 
-    import card_render  # type: ignore
+    import card_render
+    from ncm_runtime import Runtime, origin
     import render  # type: ignore
     from ncm_client import (  # noqa: F401
         NcmAuthRequired,
-        NcmClient,
         NcmError,
         artist_text,
         duration_text,
@@ -110,7 +111,7 @@ except ImportError:  # 兜底：插件目录被当作独立模块加载
         is_probable_cover,
         artist_matches,
     )
-    from together import TogetherEngine, TogetherError  # type: ignore
+    from together import TogetherError  # type: ignore
     from cdp_bridge import CdpBridge, CdpError  # type: ignore
 
 
@@ -137,10 +138,12 @@ SWITCH_PATTERN = re.compile(
 )
 
 CONFIRM_PATTERN = re.compile(
-    r"^[\s，,、。.!！~～]*(?:确认|确定|确认一下|就这样|改吧|建吧|加吧|执行|好|可以)[\s，,、。.!！~～]*$"
+    r"^[\s，,、。.!！~～]*(?:确认|确定|确认一下|就这样|改吧|建吧|加吧|执行)[\s，,、。.!！~～]*$"
 )
 
 TOGETHER_ALIASES = {
+    "help": {"帮助", "help", "?"},
+    "memory": {"记忆", "日报", "周报", "共同歌单", "清除记忆", "选歌"},
     "join": {"加入", "进房", "接受", "join", "accept"},
     "status": {"状态", "status", "现在"},
     "room": {"房间", "列表", "歌单", "room", "list", "playlist"},
@@ -249,139 +252,29 @@ def parse_together_link(text: str) -> Optional[Tuple[str, str]]:
     return room_id, inviter_id
 
 
-class NeteaseTogetherPlugin(Star):
+class NeteaseTogetherPlugin(Star, Runtime):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.cfg = config if config is not None else {}
-        self.client = NcmClient(
-            cookie=str(self._c("cookie", "") or ""),
-            timeout=float(self._c("request_timeout", 12) or 12),
-            logger=logger,
-            proxy=str(self._c("http_proxy", "") or ""),
-        )
-        self.engine = TogetherEngine(
-            self.client,
-            logger=logger,
-            heartbeat_interval=float(self._c("heartbeat_interval", 3) or 3),
-            room_max_age=float(self._c("room_max_age", 1680) or 0),
-            auto_advance=bool(self._c("host_auto_advance", False)),
-        )
-        self.engine.join_sync_progress = bool(self._c("join_sync_progress", True))
+        self._setup_runtime()
         self.cdp = CdpBridge(
             port=int(self._c("cdp_port", 9222) or 9222),
             node_path=str(self._c("node_path", "node") or "node"),
             client_path=str(self._c("client_path", "") or ""),
             logger=logger,
         )
-        self._room_id: str = ""
-        self._watch_task: Optional[asyncio.Task] = None
 
-    # ------------------------------------------------------------------ #
-    # 生命周期
-    # ------------------------------------------------------------------ #
     async def initialize(self) -> None:
-        # Cookie 优先级：扫码/登录写入的 KV 优先，其次配置项，最后环境变量。
-        #
-        # 之前是「配置项优先」，配置里躺着一份过期的 MUSIC_U：扫码登录明明成功、
-        # KV 也写了新 Cookie，一重启又被配置里那条盖回去，于是永远「登录不上」。
-        # 再加一个 cookie_source=cleared 的标记：主动登出之后，配置里那份也不许再捡回来。
-        self._qr = None
-        kv_cookie = str(await self._kv_get("cookie", "") or "").strip()
-        cleared = bool(await self._kv_get("cookie_cleared", False))
-        cookie = kv_cookie
-        if not cookie and not cleared:
-            cookie = str(self._c("cookie", "") or "").strip()
-        if not cookie and not cleared:
-            cookie = os.environ.get("NETEASE_COOKIE", "")
-        if cookie:
-            self.client.set_cookie(cookie)
-        logger.info(
-            "[netease] Cookie 来源={} 长度={}".format(
-                "扫码/登录写入" if kv_cookie else ("已主动登出" if cleared else "配置项"),
-                len(cookie),
-            )
-        )
-
-        # 客户端版本伪装：官方 App 会校验房间里对方的版本，太老直接拒进
         try:
-            self.client.appver = str(self._c("client_appver", "") or self.client.appver).strip()
-            self.client.versioncode = str(
-                self._c("client_versioncode", "") or self.client.versioncode
-            ).strip()
-            self.client.osver = str(self._c("client_osver", "") or self.client.osver).strip()
-        except Exception:
-            pass
-
-        self._room_id = str(await self._kv_get("room_id", "") or "")
-        if not self._room_id:
-            self._room_id = str(self._c("default_room_id", "") or "")
-
-        # 重启后把房主房间接回来：房间还在服务端活着，就得继续心跳，否则几秒后就失效。
-        if self.client.logged_in:
-            try:
-                stored = await self._kv_get("host_room", {})
-                if isinstance(stored, dict) and stored.get("roomId"):
-                    if self.engine.restore_host(stored):
-                        try:
-                            await self.engine.host_attach(
-                                stored["roomId"], stored.get("creatorId") or ""
-                            )
-                            # 房间号对得上不算数，得问服务端「我还在里面吗」，
-                            # 否则会对着一个已经死掉的房间一直发心跳。
-                            if not await self.engine.host_alive():
-                                raise TogetherError("服务端说已经不在这个房间里了")
-                            self._room_id = str(stored["roomId"])
-                            logger.info(
-                                "[netease] 已接管自建房间 {}，心跳恢复".format(
-                                    stored["roomId"]
-                                )
-                            )
-                        except Exception as exc:
-                            logger.info(
-                                "[netease] 旧自建房间不可用了（{}），已清理".format(exc)
-                            )
-                            self.engine._host = None
-                            await self._kv_set("host_room", {})
-            except Exception as exc:  # pragma: no cover - 启动阶段不阻塞
-                logger.warning("[netease] 恢复房主房间失败: {}".format(exc))
-
-        if self._c("auto_watch", False):
-            self._watch_task = asyncio.create_task(self._watch_loop())
-            logger.info(
-                "[netease] 自动陪听已启动 interval={}s".format(
-                    self._c("auto_watch_interval", 25)
-                )
-            )
-
-        # 重启后恢复「房主最后一次真实在放什么」，否则只能看到我自己的命令
-        try:
-            saved = await self._kv_get("ncm_host_state", None)
-            if saved:
-                self.engine.import_state(saved)
-                logger.info("[netease] 已恢复房主播放记录 room={}".format(
-                    ",".join(self.engine.export_state().get("host_cmd", {}).keys()) or "-"
-                ))
-        except Exception:
-            pass
-        logger.info(
-            "[netease] 插件已加载 cookie={} room={}".format(
-                "yes" if self.client.logged_in else "no", self._room_id or "-"
-            )
-        )
+            await self._start()
+        except BaseException:
+            if self._lease:
+                self._lease.close()
+                self._lease = None
+            raise
 
     async def terminate(self) -> None:
-        if self._watch_task:
-            self._watch_task.cancel()
-            self._watch_task = None
-        try:
-            await self.engine.stop_host_loop()
-        except Exception:
-            pass
-        try:
-            await self._kv_set("ncm_host_state", self.engine.export_state())
-        except Exception:
-            pass
-        await self.client.close()
+        await self._shutdown()
 
     # ------------------------------------------------------------------ #
     # 配置 / KV / 权限
@@ -404,7 +297,7 @@ class NeteaseTogetherPlugin(Star):
         try:
             await self.put_kv_data(key, value)
         except Exception as exc:  # pragma: no cover
-            logger.warning("[netease] KV 写入失败 {}: {}".format(key, exc))
+            logger.warning("[netease] KV 写入失败 %s: %s", key, type(exc).__name__)
 
     def _astrbot_super_admins(self) -> List[str]:
         """AstrBot 全局配置里的超级管理员（admins_id）。取不到就是空表。"""
@@ -464,10 +357,10 @@ class NeteaseTogetherPlugin(Star):
                     return True
             except Exception:
                 pass
-        sender = str(event.get_sender_id() or "")
+        sender = str(getattr(event, "get_sender_id", lambda: "")() or "")
         try:
             role = str(getattr(event, "role", "") or "")
-            if role in ("admin", "owner", "superadmin", "super_admin"):
+            if role == "admin":
                 return True
         except Exception:
             pass
@@ -479,28 +372,15 @@ class NeteaseTogetherPlugin(Star):
         return bool(sender) and sender in [str(a).strip() for a in admins]
 
     def _deny_write(self, event: AstrMessageEvent) -> Optional[str]:
-        if self._is_admin(event):
-            return None
-        return (
-            "这个操作会改外部状态（评论/私信/切歌/改歌单），"
-            "只有超级管理员能用。\n"
-            "要放开：AstrBot 全局配置的 admins_id，或插件配置 admins 里填自己的账号 ID。"
-        )
+        return self._room_denied(event, write=True)
 
     def _deny_private_read(self, event: AstrMessageEvent) -> Optional[str]:
-        if self._is_admin(event):
+        if self._private_admin(event):
             return None
-        return "这是网易云账号私有数据，仅管理员可查询。"
+        return "网易云账号操作仅管理员可在私聊中使用。"
 
-    async def _persist_cookie(self) -> None:
-        await self._kv_set("cookie", self.client.cookie)
-        await self._kv_set("cookie_cleared", False)
-        try:
-            if self.cfg is not None and hasattr(self.cfg, "save_config"):
-                self.cfg["cookie"] = self.client.cookie
-                self.cfg.save_config()
-        except Exception as exc:  # pragma: no cover
-            logger.debug("[netease] 写回配置失败（不影响使用）：%s", exc)
+    def _pending_key(self, event):
+        return (origin(event), str(event.get_sender_id()))
 
     # ------------------------------------------------------------------ #
     # 文本解析
@@ -547,6 +427,8 @@ class NeteaseTogetherPlugin(Star):
     async def cmd_link(self, event: AstrMessageEvent):
         """把一起听分享链接直接甩给机器人，它就自己进房。"""
         text = (event.message_str or "").strip()
+        if re.match(r"^[/!！$]?一起听\s+", text):
+            return
         parsed = parse_together_link(text)
         if not parsed:
             return
@@ -559,11 +441,6 @@ class NeteaseTogetherPlugin(Star):
     # 「刚放完《碎碎念》」，压根没调 netease_together_now）。
     # 所以「一起听 + 问现状」这种句子，这里确定性地直接答，不经过 LLM。
     # ------------------------------------------------------------------ #
-    @filter.regex(
-        r"^[\s/!！。.、$]*(?:姜若璃|小璃|若璃|小姜|ncm)?[\s，,、:：]*"
-        r"(暂停|停一下|继续|继续放|继续听|接着放|继续播|恢复播放|播放|下一首|切下一首|下一曲|"
-        r"上一首|切上一首|上一曲)[吧呀啊哈了啦~～。！!，,\s]*$"
-    )
     async def _llm_say(self, event: AstrMessageEvent, fact: str, user_text: str = "") -> str:
         """动作我做完，话交给模型说。
 
@@ -583,7 +460,10 @@ class NeteaseTogetherPlugin(Star):
             persona = self.context.persona_manager.get_default_persona_v3(
                 event.unified_msg_origin
             )
-            system_prompt = str(getattr(persona, "prompt", "") or "")
+            if inspect.isawaitable(persona):
+                persona = await persona
+            system_prompt = str((persona.get("prompt") if isinstance(persona, dict)
+                                 else getattr(persona, "prompt", "")) or "")
         except Exception:
             system_prompt = ""
         prompt = (
@@ -607,6 +487,11 @@ class NeteaseTogetherPlugin(Star):
         except Exception:
             return ""
 
+    @filter.regex(
+        r"^[\s/!！。.、$]*(?:姜若璃|小璃|若璃|小姜|ncm)?[\s，,、:：]*"
+        r"(暂停|停一下|继续|继续放|继续听|接着放|继续播|恢复播放|播放|下一首|切下一首|下一曲|"
+        r"上一首|切上一首|上一曲)[吧呀啊哈了啦~～。！!，,\s]*$"
+    )
     async def cmd_quick(self, event: AstrMessageEvent):
         """切歌 / 暂停 / 继续：动作我确定性地执行，话交给模型说。
 
@@ -637,9 +522,9 @@ class NeteaseTogetherPlugin(Star):
         ):
             return
 
-        room = await self._room()
-        if not room:
+        if self._deny_write(event) or not self._room_id:
             return
+        room = self._room_id
 
         action = None
         if core.startswith(("暂停", "停一下")):
@@ -653,25 +538,20 @@ class NeteaseTogetherPlugin(Star):
         if action is None:
             return
 
-        deny = self._deny_write(event)
-        if deny:
-            setattr(event, "_ncm_executed", {"action": action, "error": deny})
-            self._last_action = {"action": action, "error": deny, "ts": time.time()}
-            self._ctx_cache = None
-            return
-
         try:
-            if action == "pause":
-                snapshot = await self.engine.set_playing(room, False)
-            elif action == "resume":
-                snapshot = await self.engine.set_playing(room, True)
+            if self.engine.is_host:
+                if action in ("pause", "resume"):
+                    snapshot = await self.engine.host_set_playing(action == "resume")
+                else:
+                    snapshot = await self.engine.host_step(action == "next")
+                await self._persist_host()
+            elif action in ("pause", "resume"):
+                snapshot = await self.engine.set_playing(room, action == "resume")
             else:
                 snapshot = await self.engine.step(room, action == "next")
         except (TogetherError, NcmError) as exc:
-            # 失败也别自己写道歉词，把原因交给模型，以她的口吻说出来
-            setattr(event, "_ncm_executed", {"action": action, "error": str(exc)})
-            self._last_action = {"action": action, "error": str(exc), "ts": time.time()}
-            self._ctx_cache = None
+            yield event.plain_result("控制失败：{}".format(exc))
+            event.stop_event()
             return
 
         setattr(event, "_ncm_executed", {"action": action, "snapshot": snapshot})
@@ -745,7 +625,10 @@ class NeteaseTogetherPlugin(Star):
             yield event.plain_result(deny)
             event.stop_event()
             return
-        room = await self._room()
+        try:
+            room = await self._room()
+        except (NcmError, TogetherError):
+            return
         if not room:
             return
 
@@ -807,7 +690,9 @@ class NeteaseTogetherPlugin(Star):
 
         没有待确认操作就直接放行，别把普通聊天里的「好」「可以」吃掉。
         """
-        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not self._private_admin(event) or not CONFIRM_PATTERN.fullmatch(event.message_str.strip()):
+            return
+        umo = self._pending_key(event)
         item = self._pending_writes().get(umo)
         if not item:
             return
@@ -832,25 +717,22 @@ class NeteaseTogetherPlugin(Star):
         if re.match(r"^[/!！$]\s*(一起听|ncm)", text):
             return
         deny = self._deny_write(event)
-        if deny:
-            yield event.plain_result(deny)
+        if deny or not self._is_admin(event):
+            yield event.plain_result(deny or "退出房间仅限管理员。")
             event.stop_event()
             return
-        room = await self._room()
+        room = self._room_id
         if not room:
             yield event.plain_result("现在没在房间里。")
             event.stop_event()
             return
         was_host = self.engine.is_host
         try:
-            await self.engine.leave(room)
+            await self._leave_room(event, room)
         except (TogetherError, NcmError) as exc:
             yield event.plain_result("退出没成功：{}".format(exc))
             event.stop_event()
             return
-        self._room_id = ""
-        await self._kv_set("room_id", "")
-        self._ctx_cache = None
         self._last_action = {"action": "leave", "ts": time.time()}
         fact = "已经退出一起听房间" + ("，房间是我建的所以一起解散了" if was_host else "")
         line = ""
@@ -869,12 +751,17 @@ class NeteaseTogetherPlugin(Star):
         这样用户说「这首歌谁唱的」「切了吧」「暂停一下」时，模型不用先调工具就知道现状。
         10 秒缓存，避免每条消息都打一次接口。
         """
+        if not self.client.logged_in or not self._owner or self._owner != origin(event) or self._room_denied(event):
+            return
+        if not self._deny_write(event) and (self._c('companion_enabled', True) or self._c('auto_dj', False)):
+            self._comp.note_mood(event.message_str or "")
         if not self._c("inject_room_context", True):
             return
-        if not self.client.logged_in:
-            return
         try:
+            owner = self._owner
             block = await self._room_context_block()
+            if owner != self._owner or self._room_denied(event):
+                return
         except Exception:
             return
         if not block:
@@ -899,7 +786,7 @@ class NeteaseTogetherPlugin(Star):
             )
             self._ctx_cache = (now, text)
             return text
-        snapshot = await self.engine.snapshot(room_id)
+        snapshot = await self._snapshot_with_presence(room_id)
         lines = ["【网易云一起听·实时状态】"]
         act = getattr(self, "_last_action", None)
         if act and time.time() - float(act.get("ts") or 0) < 25:
@@ -959,23 +846,16 @@ class NeteaseTogetherPlugin(Star):
         partner = snapshot.get("partner") or {}
         if snapshot.get("together") or partner:
             lines.append(
-                "陪听：{}（uid {}）正在和我一起听".format(
-                    partner.get("nickname") or "对方", partner.get("userId") or "?"
+                "陪听：{}正在和我一起听".format(
+                    partner.get("nickname") or "对方"
                 )
             )
         else:
             lines.append("陪听：房间里只有我自己，对方还没进来。")
-        if self.engine.is_host:
-            left = self.engine.room_time_left
-            if left:
-                lines.append("房间剩余寿命：约 {:.0f} 分钟（到期会自动换新房间）".format(left / 60))
-        lines.append(
-            "说明：声音在对方手机上播放，你只能控制房间；切歌/暂停这类动作插件已经替你"
-            "执行完了（看上面「本轮刚做过」），不要重复调工具，直接开口说话；"
-            "要查实时状态用 netease_together_now。"
-        )
+        lines.append("声音在对方手机上播放。只有标明本轮刚做过的动作才无需重复调用工具。")
         text = "\n".join(lines)
-        self._ctx_cache = (now, text)
+        if room_id == (self.engine.host_room_id or self._room_id):
+            self._ctx_cache = (now, text)
         return text
 
     @filter.command("点歌")
@@ -1007,6 +887,11 @@ class NeteaseTogetherPlugin(Star):
                 # 没写子命令时把整句当搜索词，符合直觉
                 sub, rest = "search", (token + (" " + rest if rest else ""))
 
+        if sub in {"cookie", "login", "qr", "logout", "post_comment", "like", "audio"}:
+            deny = self._deny_private_read(event)
+            if deny:
+                yield event.plain_result(deny)
+                return
         try:
             if sub == "help":
                 yield event.plain_result(render.help_text())
@@ -1018,20 +903,7 @@ class NeteaseTogetherPlugin(Star):
                         "从浏览器登录 music.163.com 后，开发者工具 → Application → Cookies 复制。"
                     )
                     return
-                if not self._is_admin(event):
-                    yield event.plain_result("设置 Cookie 只有管理员能做。")
-                    return
-                self.client.set_cookie(rest)
-                await self._persist_cookie()
-                account = await self.client.account()
-                if account.get("loggedIn"):
-                    yield event.plain_result(
-                        "Cookie 已保存，登录成功：{}（ID {}）".format(
-                            account.get("nickname"), account.get("userId")
-                        )
-                    )
-                else:
-                    yield event.plain_result("Cookie 已保存，但没取到账号信息，可能已过期。")
+                yield event.plain_result(await self._login(event, "cookie", rest))
 
             elif sub == "login":
                 async for result in self._op_login(event, rest):
@@ -1042,12 +914,7 @@ class NeteaseTogetherPlugin(Star):
                     yield result
 
             elif sub == "logout":
-                if not self._is_admin(event):
-                    yield event.plain_result("只有管理员能清除登录态。")
-                    return
-                self.client.set_cookie("")
-                await self._kv_set("cookie", "")
-                yield event.plain_result("已清除本地 Cookie（配置项里的不会动）。")
+                yield event.plain_result(await self._login(event, "logout"))
 
             elif sub == "status":
                 deny = self._deny_private_read(event)
@@ -1125,11 +992,12 @@ class NeteaseTogetherPlugin(Star):
                 if not rest.strip().isdigit():
                     yield event.plain_result("用法：/ncm 喜欢 歌曲ID")
                     return
-                deny = self._deny_write(event)
+                deny = self._deny_private_read(event)
                 if deny:
                     yield event.plain_result(deny)
                     return
                 result = await self.client.like_song(rest.strip(), True)
+                await self._comp.liked(event, rest.strip())
                 yield event.plain_result("已红心：歌曲 ID {}".format(result["songId"]))
 
             elif sub == "dm":
@@ -1161,61 +1029,23 @@ class NeteaseTogetherPlugin(Star):
     # 账号相关操作
     # ------------------------------------------------------------------ #
     async def _op_login(self, event: AstrMessageEvent, rest: str):
-        if not self._is_admin(event):
-            yield event.plain_result("登录只有管理员能做。")
-            return
-        parts = rest.split()
-        if len(parts) < 2:
+        if len(rest.split()) < 2:
             yield event.plain_result("用法：/ncm 登录 手机号 密码")
             return
-        yield event.plain_result("正在登录…")
-        await self.client.login_cellphone(parts[0], parts[1])
-        await self._persist_cookie()
-        account = await self.client.account()
-        yield event.plain_result(
-            "登录成功：{}（ID {}）\nCookie 已保存到插件 KV，重启后仍然有效。".format(
-                account.get("nickname") or "网易云用户", account.get("userId")
-            )
-        )
+        yield event.plain_result(await self._login(event, "login", rest))
 
     async def _op_qrcode(self, event: AstrMessageEvent):
-        if not self._is_admin(event):
-            yield event.plain_result("扫码登录只有管理员能做。")
-            return
-        info = await self.client.qrcode_create()
-        path = self._make_qr_image(info["url"])
-        if path:
-            yield self._image_result(event, path, "扫码登录：用网易云 App 扫二维码")
-        else:
-            yield event.plain_result(
-                "用网易云 App 打开这个链接确认登录：\n" + info["url"]
-            )
-        deadline = time.time() + float(self._c("qr_timeout", 120) or 120)
-        last = ""
-        while time.time() < deadline:
-            await asyncio.sleep(3)
-            result = await self.client.qrcode_check(info["key"])
-            if result["code"] == 803:
-                await self._persist_cookie()
-                account = await self.client.account()
-                yield event.plain_result(
-                    "扫码登录成功：{}（ID {}）".format(
-                        account.get("nickname") or result.get("nickname") or "",
-                        account.get("userId") or "",
-                    )
-                )
-                return
-            if result["code"] == 800:
-                yield event.plain_result("二维码已过期，重新发「/ncm 扫码」。")
-                return
-            if result["message"] != last:
-                last = result["message"]
-                logger.info("[netease] 扫码状态：%s", last)
-        yield event.plain_result("等太久了，二维码作废。重新发「/ncm 扫码」。")
+        yield event.plain_result(await self._begin_qr(event))
+
+    async def _deliver_qr(self, umo, path):
+        if MessageChain is None or Image is None:
+            return False
+        result = await self.context.send_message(umo, MessageChain([Image.fromFileSystem(path)]))
+        return result is not False
 
     def _make_qr_image(self, text: str) -> str:
         try:
-            import qrcode  # 可选依赖
+            import qrcode
         except Exception:
             return ""
         try:
@@ -1228,21 +1058,12 @@ class NeteaseTogetherPlugin(Star):
             qr.add_data(text)
             qr.make(fit=True)
             image = qr.make_image(fill_color="black", back_color="white")
-            path = os.path.join(
-                tempfile.gettempdir(), "ncm_qr_{}.png".format(int(time.time()))
-            )
+            path = self._media_path("qr")
             image.save(path)
             return path
         except Exception as exc:  # pragma: no cover
             logger.debug("[netease] 生成二维码失败：%s", exc)
             return ""
-
-    @staticmethod
-    def _image_result(event: AstrMessageEvent, path: str, text: str):
-        try:
-            return event.image_result(path)
-        except Exception:
-            return event.plain_result(text + "\n" + path)
 
     async def _op_status(self) -> str:
         lines = []
@@ -1320,7 +1141,7 @@ class NeteaseTogetherPlugin(Star):
         yield event.plain_result(render.fmt_comment_list(data, song, page))
 
     async def _op_post_comment(self, event: AstrMessageEvent, rest: str):
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -1416,7 +1237,7 @@ class NeteaseTogetherPlugin(Star):
             yield event.plain_result(render.clip("\n".join(lines)))
             return
 
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -1450,6 +1271,35 @@ class NeteaseTogetherPlugin(Star):
             else:
                 sub, tail = "unknown", plain
 
+        if sub == "help":
+            yield event.plain_result(render.help_text())
+            return
+        if sub == "memory":
+            if not self._is_admin(event) or (not self._private_admin(event) and self._owner != origin(event)):
+                yield event.plain_result("仅管理员在绑定会话或私聊中可用。")
+                return
+            if token == "选歌" and self._owner != origin(event):
+                yield event.plain_result("请在绑定会话里选歌。")
+                return
+            try:
+                yield event.plain_result(await self._comp.report(event, token, tail))
+            except (TogetherError, NcmError, ValueError, asyncio.TimeoutError) as exc:
+                yield event.plain_result("陪听操作未完成：{}".format(exc))
+            return
+        if sub == "takeover":
+            deny = self._deny_write(event)
+            if not self._private_admin(event):
+                yield event.plain_result(deny or "接管仅限管理员私聊。")
+                return
+        elif sub != "diagnose":
+            deny = self._room_denied(event)
+            if deny:
+                yield event.plain_result(deny)
+                return
+            if sub in {"watch", "unwatch", "invite", "link", "card", "like", "create", "join", "leave"} and not self._is_admin(event):
+                yield event.plain_result("只有管理员可以操作。")
+                return
+
         try:
             if sub == "join":
                 async for result in self._tg_join(event, tail):
@@ -1464,10 +1314,6 @@ class NeteaseTogetherPlugin(Star):
                     yield result
 
             elif sub == "takeover":
-                deny = self._deny_write(event)
-                if deny:
-                    yield event.plain_result(deny)
-                    return
                 # 强行接管账号当前所在的房间（多实例抢房时的逃生口）
                 try:
                     current = await self.engine.current_room()
@@ -1477,14 +1323,15 @@ class NeteaseTogetherPlugin(Star):
                 if not current.get("inRoom"):
                     yield event.plain_result("账号现在不在任何一起听房间里，直接 /一起听 建房 就行。")
                     return
-                await self.engine.host_attach(
-                    current["roomId"], str(current.get("creatorId") or "")
-                )
-                self._room_id = current["roomId"]
-                await self._kv_set("room_id", current["roomId"])
-                await self._persist_host()
+                if current.get("creatorId") != await self.engine.my_uid():
+                    yield event.plain_result("此账号不是房主，不能接管。")
+                    return
+                async with self._room_lock:
+                    await self.engine.stop_host_loop()
+                    await self.engine.host_attach(current["roomId"], current["creatorId"])
+                    await self._bind(event, current["roomId"])
                 yield event.plain_result(
-                    "已接管房间 {}（房主 {}）。\n心跳继续发着，房间不会掉。".format(
+                    "已接管房间 {}（房主 {}）。\n已恢复心跳。".format(
                         current["roomId"], current.get("creatorId") or "?"
                     )
                 )
@@ -1517,14 +1364,14 @@ class NeteaseTogetherPlugin(Star):
             elif sub == "status":
                 if self.engine.idle_closed:
                     yield event.plain_result(
-                        "房间到期了（到 30 分钟上限，当时房间里没人听，就没有自动重建）。\n"
+                        "房间长时间无人陪听，已自动关闭。\n"
                         "想继续听就说一声，我重新开一个；或者在对话里直接说「一起听歌」。"
                     )
                     return
                 if self.engine.host_lost:
                     yield event.plain_result(
-                        "房间已经结束了（心跳连续失败，服务端判失效，或者被另一台设备顶掉了）。\n"
-                        "发「/一起听 建房」重新开一个，链接会换新的。"
+                        "心跳连续失败，正在检查房间状态。\n"
+                        "可稍后重试，或私聊发送「/一起听 诊断」。"
                     )
                     return
                 room = await self._room()
@@ -1710,6 +1557,7 @@ class NeteaseTogetherPlugin(Star):
                     yield event.plain_result("房间里现在没有歌。")
                     return
                 await self.client.like_song(song_id)
+                await self._comp.liked(event, song_id)
                 name = (snapshot.get("song") or {}).get("name") or song_id
                 yield event.plain_result("已红心：{}".format(name))
 
@@ -1724,8 +1572,12 @@ class NeteaseTogetherPlugin(Star):
                 )
 
             elif sub == "watch":
+                if not self._owner:
+                    yield event.plain_result("请先建房或加入房间。")
+                    return
                 await self._add_watcher(event)
-                yield event.plain_result("这个会话已订阅换歌播报。")
+                yield event.plain_result("已订阅换歌播报。" if self._c("auto_watch", False)
+                                         else "已保存订阅，开启插件配置 auto_watch 后生效。")
 
             elif sub == "unwatch":
                 await self._remove_watcher(event)
@@ -1773,9 +1625,7 @@ class NeteaseTogetherPlugin(Star):
                     yield event.plain_result(deny)
                     return
                 room = await self._room()
-                await self.engine.leave(room)
-                self._room_id = ""
-                await self._kv_set("room_id", "")
+                await self._leave_room(event, room)
                 yield event.plain_result("已退出房间 {}。".format(room))
 
             elif sub == "create":
@@ -1812,7 +1662,7 @@ class NeteaseTogetherPlugin(Star):
     # ------------------------------------------------------------------ #
     async def _join_by_link(self, event: AstrMessageEvent, room_id: str, inviter_id: str):
         """收到分享链接就直接进房。已经在自己房里时先说清楚，别偷偷退掉。"""
-        deny = self._deny_write(event)
+        deny = self._deny_write(event) or (None if self._is_admin(event) else "进房仅限管理员。")
         if deny:
             yield event.plain_result(deny)
             return
@@ -1844,12 +1694,14 @@ class NeteaseTogetherPlugin(Star):
             )
             return
         try:
-            result = await self.engine.join(room_id, inviter_id)
+            async with self._room_lock:
+                if self._deny_write(event):
+                    raise TogetherError("房间已绑定到其他会话。")
+                result = await self.engine.join(room_id, inviter_id)
+                await self._bind(event, room_id)
         except (TogetherError, NcmError) as exc:
             yield event.plain_result("进房失败：{}".format(exc))
             return
-        self._room_id = room_id
-        await self._kv_set("room_id", room_id)
         snapshot = result.get("snapshot") if isinstance(result, dict) else None
         head = "🔗 已经进房：{}（邀请人 {}）".format(room_id, inviter_id)
         if snapshot:
@@ -1878,13 +1730,9 @@ class NeteaseTogetherPlugin(Star):
                 "房间号从网易云「一起听」邀请卡片/私信里看；邀请人ID 是对方的纯数字账号。"
             )
             return
-        room_id, inviter_id = parts[0], parts[1]
-        result = await self.engine.join(room_id, inviter_id)
-        self._room_id = room_id
-        await self._kv_set("room_id", room_id)
-        yield event.plain_result(
-            render.fmt_snapshot(result["snapshot"]) + "\n已进房，可以直接「/一起听 加 歌名」。"
-        )
+        async for result in self._join_by_link(event, parts[0], parts[1]):
+            yield result
+
 
     async def _tg_room(self, event: AstrMessageEvent, room_id: str):
         snapshot = await self.engine.snapshot(room_id)
@@ -1939,18 +1787,17 @@ class NeteaseTogetherPlugin(Star):
     async def _tg_create(self, event: AstrMessageEvent):
         """建房：优先纯 HTTP（Linux/Docker 可用），失败再退回本机客户端 CDP。"""
         try:
-            info = await self.engine.host_create()
+            info = await self._create_room(event)
         except NcmAuthRequired:
             raise
-        except (TogetherError, NcmError) as exc:
-            if self.cdp.supported:
+        except NcmError as exc:
+            if self._c("client_path", "") and self.cdp.supported:
                 yield event.plain_result(
                     "纯 HTTP 建房没成功（{}），改用本机客户端。".format(exc)
                 )
                 result = await self.cdp.create_room()
                 room_id = str(result.get("roomId") or "")
-                self._room_id = room_id
-                await self._kv_set("room_id", room_id)
+                await self._bind(event, room_id)
                 yield event.plain_result(
                     "客户端建房成功：roomId={}（状态 {}）\n"
                     "接着用「/一起听 邀请 对方网易云ID」发原生邀请。".format(
@@ -1965,23 +1812,6 @@ class NeteaseTogetherPlugin(Star):
             )
 
         room_id = info["roomId"]
-        already = bool(info.get("alreadyInRoom"))
-        stored = await self._kv_get("host_room", {})
-        stored_room = str((stored or {}).get("roomId") or "") if isinstance(stored, dict) else ""
-        # 同一个账号只能待在一个一起听房间里。如果服务端说「我已经在房间里」，
-        # 而这个房间又不是我们自己记着的那个，说明有另一个实例/另一台设备在占着，
-        # 直接接管会把那边的心跳和歌单搅在一起（实测两边会互相把房间关掉）。
-        if already and stored_room and room_id != stored_room:
-            yield event.plain_result(
-                "账号已经在另一个房间 {} 里了（可能是另一个 AstrBot 实例或你手机）。\n"
-                "强行接管会让两边互相踢，所以先停下来：\n"
-                "  · 确认要用这个房间：/一起听 接管\n"
-                "  · 想重开一个：先 /一起听 退出，再 /一起听 建房".format(stored_room)
-            )
-            return
-        self._room_id = room_id
-        await self._kv_set("room_id", room_id)
-        await self._persist_host()
 
         note = "（账号本来就在房间里，已接管这个房间）" if info.get("alreadyInRoom") else ""
         link = info["links"]["official"]
@@ -2007,7 +1837,7 @@ class NeteaseTogetherPlugin(Star):
         lines = [
             "🪄 建房成功{}".format(note),
             "房间号：{}   房主ID：{}".format(room_id, info["creatorId"]),
-            "心跳已开：每 3 秒一次，房间会一直活着。",
+            "房间心跳已启用，间隔 {:g} 秒。".format(self.engine.heartbeat_interval),
             "",
             ("上面的卡片就是邀请，点开直接进房。" if card_ok else "把下面的链接发给对方，手机点开就进房间："),
             ("" if card_ok else link),
@@ -2022,7 +1852,7 @@ class NeteaseTogetherPlugin(Star):
     def _card_app(self) -> str:
         """卡片模板。structmsg 行不通时可以换成 com.tencent.music.lua。"""
         try:
-            v = str(self.config.get("together_card_app") or "").strip()
+            v = str(self.cfg.get("together_card_app") or "").strip()
         except Exception:
             v = ""
         return v or "com.tencent.structmsg"
@@ -2114,7 +1944,7 @@ class NeteaseTogetherPlugin(Star):
 
     def _card_mode(self) -> str:
         try:
-            v = str(self.config.get("card_mode") or "").strip().lower()
+            v = str(self.cfg.get("card_mode") or "").strip().lower()
         except Exception:
             v = ""
         return v or "image"
@@ -2133,19 +1963,13 @@ class NeteaseTogetherPlugin(Star):
             return False
         try:
             cover = await self._fetch_bytes(preview)
-            png = card_render.render_card(link, title, desc, room_id, cover or None)
+            png = await asyncio.to_thread(card_render.render_card, link, title, desc, room_id, cover or None)
             if not png:
                 return False
-            import tempfile, hashlib
-
-            name = "together_card_{}.png".format(
-                hashlib.md5((room_id or link).encode()).hexdigest()[:10]
-            )
-            path = os.path.join(tempfile.gettempdir(), name)
-            with open(path, "wb") as fh:
-                fh.write(png)
-            await self.context.send_message(umo, MessageChain([Image.fromFileSystem(path)]))
-            return True
+            path = self._media_path("card")
+            await asyncio.to_thread(Path(path).write_bytes, png)
+            result = await self.context.send_message(umo, MessageChain([Image.fromFileSystem(path)]))
+            return result is not False
         except Exception as exc:
             logger.warning("[netease] 图片卡发送失败: %s", exc)
             return False
@@ -2170,13 +1994,14 @@ class NeteaseTogetherPlugin(Star):
             card = self._together_card(link, title, desc, uin, preview)
             if card is not None and MessageChain is not None:
                 try:
-                    await self.context.send_message(umo, MessageChain([card]))
-                    ok = True
+                    sent = await self.context.send_message(umo, MessageChain([card]))
+                    ok = ok or sent is not False
                 except Exception as exc:
                     logger.warning("[netease] 卡片发送失败: %s", exc)
         return ok
 
     async def _persist_host(self) -> None:
+        self._ctx_cache = None
         state = self.engine.host_state()
         try:
             await self._kv_set("host_room", state or {})
@@ -2185,12 +2010,16 @@ class NeteaseTogetherPlugin(Star):
 
     async def _tg_diagnose(self, event: AstrMessageEvent):
         """/一起听 诊断：把「登录 / eapi 通道 / 房间」三层分开报，省得猜。"""
-        lines: List[str] = []
+        lines = [f"网易云一起听 v2.4.0 · {sys.platform} · Python {sys.version.split()[0]}",
+                 card_render.self_check(),
+                 "后台维护：" + ("运行中" if self._watch_task and not self._watch_task.done() else "未启动"),
+                 "心跳：" + ("运行中" if self.engine._host_task and not self.engine._host_task.done() else "未启动"),
+                 "会话：" + ("已绑定" if self._owner else "未绑定")]
         try:
             account = await self.client.account()
         except NcmError as exc:
             account = {}
-            lines.append("账号接口：失败（{}）".format(exc))
+            lines.append("账号接口连接失败：" + type(exc).__name__)
         uid = str(account.get("userId") or "")
         lines.append(
             "登录：{}（{}）".format(
@@ -2203,28 +2032,11 @@ class NeteaseTogetherPlugin(Star):
             yield event.plain_result("\n".join(lines))
             return
 
-        import eapi as _eapi  # 只用来读密钥指纹，确认实现加载正常
-
-        eapi_ok = False
-        detail = ""
         try:
-            # 拿一个不存在的房间做心跳：能走到业务层错误说明「登录 + 加密」都通了
-            await self.client.eapi(
-                "listen/together/heartbeat",
-                {"roomId": "0", "songId": 0, "playStatus": "PLAY", "progress": 0},
-            )
-            eapi_ok = True
-            detail = "服务端接受了请求"
-        except NcmAuthRequired as exc:
-            detail = "Cookie 无 MUSIC_U：{}".format(exc)
+            await self.client.eapi("listen/together/status/get", {})
+            lines.append("房间接口：可连接")
         except NcmError as exc:
-            text = str(exc)
-            eapi_ok = "301" not in text
-            detail = text[:120]
-        lines.append(
-            "eapi 通道：{}（{}）".format("OK" if eapi_ok else "异常", detail)
-        )
-        lines.append("加密实现：AES-128-ECB / key={}".format(_eapi.EAPI_KEY.decode()))
+            lines.append("房间接口异常：" + type(exc).__name__)
         lines.append(
             "客户端伪装：appver={} build={} osver={}".format(
                 self.client.appver, self.client.versioncode, self.client.osver
@@ -2469,7 +2281,8 @@ class NeteaseTogetherPlugin(Star):
                 value = json.loads(value)
             except Exception:
                 return []
-        return [str(v) for v in value] if isinstance(value, list) else []
+        return [self._owner] if (self._owner and self._c("auto_watch", False)
+                                 and isinstance(value, list) and self._owner in value) else []
 
     async def _add_watcher(self, event: AstrMessageEvent) -> None:
         umo = str(getattr(event, "unified_msg_origin", "") or "")
@@ -2484,137 +2297,6 @@ class NeteaseTogetherPlugin(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         watchers = [w for w in await self._watchers() if w != umo]
         await self._kv_set("watchers", watchers)
-
-    async def _watch_loop(self) -> None:
-        interval = max(15, int(self._c("auto_watch_interval", 25) or 25))
-        # 客人端单独用一个更短的节拍：回执 + 拉状态，逼近实时
-        guest_interval = max(5, int(self._c("guest_report_interval", 8) or 8))
-        last_auth_check = 0.0
-        while True:
-            try:
-                # 客人端的节拍更短：房产每轮都要回执，状态才跟得上
-                tick = guest_interval if (self.client.logged_in and not self.engine.is_host) else interval
-                await asyncio.sleep(tick)
-                # 每轮顺手把「房主真实播放记录」落盘，重启后不会退化成只看我自己的命令
-                try:
-                    await self._kv_set("ncm_host_state", self.engine.export_state())
-                except Exception:
-                    pass
-                # 每 30 分钟探一次登录态：Cookie 掉了要主动喊人，别等用户来问才炸
-                if time.time() - last_auth_check > 1800:
-                    last_auth_check = time.time()
-                    if self.client.logged_in:
-                        try:
-                            account = await self.client.account()
-                            if not account.get("loggedIn"):
-                                await self._push_text(
-                                    "⚠️ 网易云登录已失效（Cookie 过期）。\n"
-                                    "发「/ncm 扫码」重新登一次，一起听就恢复了。"
-                                )
-                        except Exception:
-                            pass
-                    continue
-                if not self.client.logged_in:
-                    continue
-                # 房间被服务端结束了：按配置自动重建，并把新链接推给订阅者
-                if self.engine.host_lost:
-                    if self._c("auto_recreate_room", True):
-                        try:
-                            info = await self.engine.host_create()
-                            self._room_id = info["roomId"]
-                            await self._kv_set("room_id", info["roomId"])
-                            await self._persist_host()
-                            await self._kv_set("last_song", "")
-                            await self._kv_set("last_partner", "")
-                            await self._push_text(
-                                "🔄 上一个房间被服务端结束了，已重建：\n{}\n\n"
-                                "点这个链接进新房间：\n{}".format(
-                                    info["roomId"], info["links"]["official"]
-                                )
-                            )
-                            logger.info(
-                                "[netease] 房间失效，已自动重建 {}".format(info["roomId"])
-                            )
-                        except Exception as exc:
-                            logger.warning("[netease] 自动重建房间失败: %s", exc)
-                    continue
-                room_id = self._room_id or str(await self._kv_get("room_id", "") or "")
-                # 快到 30 分钟上限了，提前两分钟打个招呼，别让对方一脸问号被踢
-                if self.engine.is_host and self.engine.take_rotation_warning(150):
-                    await self._push_text(
-                        "⏳ 一起听房间快满 30 分钟了（网易云的硬上限，续不了）。\n"
-                        "我先提醒一声，到点会自动发一条新链接，点进来歌接着放，不用重新点歌。"
-                    )
-                # 引擎自己在 28 分钟时换过房：把新链接补发出来
-                rotation = self.engine.take_rotation()
-                if rotation:
-                    self._room_id = rotation["roomId"]
-                    await self._kv_set("room_id", rotation["roomId"])
-                    await self._persist_host()
-                    await self._kv_set("last_song", "")
-                    await self._kv_set("last_partner", "")
-                    await self._push_text(
-                        "⏳ 房间到 30 分钟上限了（服务端硬限制），已自动换新：\n{}\n\n"
-                        "点新链接进来，歌接着放：\n{}".format(
-                            rotation["roomId"], rotation["links"]["official"]
-                        )
-                    )
-                    room_id = rotation["roomId"]
-                if not room_id:
-                    continue
-                snapshot = await self.engine.snapshot(room_id)
-                song_id = str(snapshot.get("songId") or "")
-                if not song_id:
-                    # 房间空了：可能是对方退出/解散，也可能是刚建还没加歌。
-                    # 歌单也是 0 首 + 没有播放命令，就是真没了——别一直对着空气回执，
-                    # 那样每 8 秒往一个死房间发一条命令，日志全是假的。
-                    if not snapshot.get("ids") and not (snapshot.get("playCmd") or {}).get("song"):
-                        if getattr(self, "_dead_room", "") != str(room_id):
-                            self._dead_room = str(room_id)
-                            self._room_id = ""
-                            await self._kv_set("room_id", "")
-                            self._ctx_cache = None
-                            await self._push_text(
-                                "一起听房间已经结束了（对方退出或被解散），我这边的记录清掉了。"
-                            )
-                    continue
-                # 被邀请方（我是客人）必须像真实客户端那样定期回执，
-                # 否则服务端认为这一端掉线：房主收不到我的命令，我也拿不到新房主的命令。
-                if not self.engine.is_host:
-                    try:
-                        sent = await self.engine.guest_report(room_id, snapshot)
-                        if sent and not getattr(self, "_report_logged", False):
-                            self._report_logged = True
-                            logger.info(
-                                "[netease] 已开始以被邀请方身份回执（每 %ss 一次）",
-                                guest_interval,
-                            )
-                    except Exception:
-                        pass
-                # 房主模式下顺带看看有没有人进来 / 退出
-                if self.engine.is_host:
-                    try:
-                        presence = await self.engine.presence(snapshot)
-                        who = str((presence.get("partner") or {}).get("userId") or "")
-                        prev = str(await self._kv_get("last_partner", "") or "")
-                        if who != prev:
-                            await self._kv_set("last_partner", who)
-                            name = (presence.get("partner") or {}).get("nickname") or who or "对方"
-                            if who:
-                                await self._push_text("👥 {} 进来一起听了".format(name))
-                            elif prev:
-                                await self._push_text("👋 对方离开了房间，我一个人守着")
-                    except Exception:
-                        pass
-                last = str(await self._kv_get("last_song", "") or "")
-                if song_id == last:
-                    continue
-                await self._kv_set("last_song", song_id)
-                await self._push_watchers(snapshot)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("[netease] 轮询跳过：%s", exc)
 
     async def _push_text(self, text: str) -> None:
         """给所有订阅者推一句纯文本（进房 / 离房 / 提醒用）。"""
@@ -2739,6 +2421,10 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
+        deny = self._room_denied(event)
+        if deny:
+            yield event.plain_result(deny)
+            return
         try:
             room_id = await self._room()
             snapshot = await self.engine.snapshot(room_id)
@@ -2757,146 +2443,35 @@ class NeteaseTogetherPlugin(Star):
         yield event.plain_result(render.fmt_snapshot(snapshot))
 
     async def _gen_tool_login_qr(self, event: AstrMessageEvent):
-        """发一张网易云扫码登录的二维码到当前会话。用户说「给我发个登录」「重新登录」「扫码登录」时用这个。"""
-        if not self._is_admin(event):
-            yield event.plain_result("扫码登录只有管理员能做。")
+        if not self._llm_enabled():
+            yield event.plain_result("网易云工具未启用。")
             return
-        now = time.time()
-        alive = getattr(self, "_qr", None) or {}
-        # 90 秒内刚发过一张还没过期的：别再造新的。
-        # 踩过：主人连着说几句话，每一轮都塞一张新二维码，手机扫哪张都不知道。
-        if alive and now - float(alive.get("ts") or 0) < 90 and alive.get("path"):
-            try:
-                if MessageChain is not None and Image is not None:
-                    await self.context.send_message(
-                        event.unified_msg_origin,
-                        MessageChain([Image.fromFileSystem(alive["path"])]),
-                    )
-                    yield event.plain_result(
-                        "还是刚才那张二维码，{}秒内都有效，直接扫它。".format(
-                            int(90 - (now - float(alive.get("ts") or 0)))
-                        )
-                    )
-                    return
-            except Exception:
-                pass
+        yield event.plain_result(await self._begin_qr(event))
+
+    async def _say_in(self, umo: str, text: str) -> bool:
+        if not umo or MessageChain is None or Plain is None:
+            return False
         try:
-            info = await self.client.qrcode_create()
-        except NcmError as exc:
-            yield event.plain_result("生成二维码失败：{}".format(exc))
-            return
-        path = self._make_qr_image(info["url"])
-        umo = event.unified_msg_origin
-        sent = False
-        if path:
-            try:
-                if MessageChain is not None and Image is not None:
-                    await self.context.send_message(
-                        umo, MessageChain([Image.fromFileSystem(path)])
-                    )
-                    sent = True
-            except Exception as exc:
-                logger.warning("[netease] 二维码发送失败: %s", exc)
-        if not sent:
-            yield event.plain_result(
-                "二维码图片没发出去，用网易云 App 打开这个链接确认登录：\n" + info["url"]
-            )
-            return
-        # 扫码是异步的：这里立刻返回，后台盯着结果，成功/过期都主动说一声
-        self._qr = {"key": info["key"], "path": path, "ts": time.time(), "umo": umo}
-        # 后台任务的异常必须被看到：上次就是日志里一句 TypeError 把轮询悄悄弄死了，
-        # 表面上只是「扫了没反应」，查了半天。
-        task = asyncio.create_task(self._qr_wait_and_notify(event, info, umo))
-
-        def _report(t):
-            try:
-                exc = t.exception()
-            except Exception:
-                return
-            if exc is not None:
-                logger.error("[netease] 扫码轮询任务异常退出: %r", exc)
-
-        task.add_done_callback(_report)
-        yield event.plain_result("二维码发过去了，用网易云 App 扫一下，扫完我告诉你结果。")
-
-    async def _qr_wait_and_notify(self, event, info, umo: str) -> None:
-        deadline = time.time() + float(self._c("qr_timeout", 180) or 180)
-        last = ""
-        while time.time() < deadline:
-            await asyncio.sleep(3)
-            try:
-                result = await self.client.qrcode_check(info["key"])
-            except Exception as exc:
-                logger.debug("[netease] 扫码轮询出错: %s", exc)
-                continue
-            code = result.get("code")
-            if code != last:
-                # 注意：插件里的 logger 是 stdlib logging，占位符必须 %s。
-                # 之前写成 {} 直接 TypeError，把整个轮询任务炸掉，扫码永远检测不到。
-                logger.info(
-                    "[netease] 扫码状态: %s %s (cookie 里有 MUSIC_U: %s)",
-                    code,
-                    result.get("message"),
-                    "MUSIC_U" in (self.client.cookie or ""),
-                )
-            if code == 803:
-                # 关键：803 只代表「手机点了确认」，Cookie 有没有落到客户端要自己验。
-                # 拿不到 MUSIC_U 就等于没登录，这时候必须说清楚，别再发二维码糊过去。
-                self.client.reset_session()
-                await self._persist_cookie()
-                account = await self.client.account()
-                if not account.get("loggedIn"):
-                    await self._say_in(
-                        umo,
-                        "扫码被确认了，但 Cookie 没拿到（服务端没回 MUSIC_U）。"
-                        "这次登录没成，换个方式：发我「/ncm cookie MUSIC_U=…; __csrf=…」最稳。",
-                    )
-                    self._qr = None
-                    return
-                self._qr = None
-                await self._say_in(
-                    umo,
-                    "扫码登录成功：{}（ID {}）".format(
-                        account.get("nickname") or result.get("nickname") or "",
-                        account.get("userId") or "",
-                    ),
-                )
-                return
-            if code in (800, 801, 802) and str(code) != last:
-                last = str(code)
-        self._qr = None
-        await self._say_in(umo, "二维码过期了，要再登一次就说「发我登录二维码」。")
-
-    async def _say_in(self, umo: str, text: str) -> None:
-        """往指定会话直接说一句（后台任务用，不能靠 event 回话）。"""
-        try:
-            if MessageChain is None or Plain is None:
-                return
-            await self.context.send_message(umo, MessageChain([Plain(text)]))
+            return await self.context.send_message(umo, MessageChain([Plain(text)])) is not False
         except Exception as exc:
-            logger.debug("[netease] 推送 %s 失败：%s", umo, exc)
+            logger.warning("[netease] 推送失败：%s", type(exc).__name__)
+            return False
 
     async def _gen_tool_logout(self, event: AstrMessageEvent):
         """退出网易云账号（清掉本地 Cookie）。用户说「账号退出」「登出网易云」「重新登录先登出」时用这个。"""
-        if not self._is_admin(event):
-            yield event.plain_result("登出只有管理员能做。")
+        if not self._llm_enabled():
+            yield event.plain_result("网易云工具未启用。")
             return
-        await self._kv_set("cookie", "")
-        await self._kv_set("cookie_cleared", True)
-        try:
-            self.client.set_cookie("")
-            self.client.reset_session()
-        except Exception:
-            pass
-        self._ctx_cache = None
-        yield event.plain_result(
-            "已经登出：本地 Cookie 和配置里那份都停用了。要重新登就说「发我登录二维码」。"
-        )
+        yield event.plain_result(await self._login(event, "logout"))
+
 
     async def _gen_tool_together_leave(self, event: AstrMessageEvent):
         """退出一 起听：结束共享房间，我这端立刻停止回执和播报。"""
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
+            return
+        if not self._is_admin(event):
+            yield event.plain_result("仅管理员可使用此功能。")
             return
         deny = self._deny_write(event)
         if deny:
@@ -2908,13 +2483,10 @@ class NeteaseTogetherPlugin(Star):
             return
         was_host = self.engine.is_host
         try:
-            await self.engine.leave(room)
+            await self._leave_room(event, room)
         except (TogetherError, NcmError) as exc:
             yield event.plain_result("退出没成功：{}".format(exc))
             return
-        self._room_id = ""
-        await self._kv_set("room_id", "")
-        self._ctx_cache = None
         self._last_action = {"action": "leave", "ts": time.time()}
         yield event.plain_result(
             "已退出一起听房间 {}{}。".format(
@@ -3026,36 +2598,21 @@ class NeteaseTogetherPlugin(Star):
         sid = str(song["id"])
         try:
             snap = await self.engine.snapshot(room)
-            ids = [str(x) for x in (snap.get("ids") or [])]
-            if sid in ids:
-                if when == "end":
-                    yield event.plain_result(
-                        "「{} — {}」已经在房间里了（第 {} 首）。".format(
-                            song.get("name"), artist_text(song), ids.index(sid) + 1
-                        )
-                    )
-                    return
-            else:
-                # 先试着直接插：REPLACE 是全量覆盖，不依赖 ADD 那个被封的接口
-                cur = int(snap.get("index") or 0)
-                pos = 0 if when == "end" else cur + 2
-                await self.engine.list_edit(
-                    room, "insert", song_id=sid, position=(len(ids) + 1 if when == "end" else pos)
-                )
-                fresh = await self.engine.snapshot(room)
-                if sid not in [str(x) for x in (fresh.get("ids") or [])]:
-                    # 退回到 ADD 通道试试
-                    await self.engine.ensure_in_playlist(room, sid)
-                    fresh = await self.engine.snapshot(room)
-                ids = [str(x) for x in (fresh.get("ids") or [])]
-                if sid not in ids:
-                    yield event.plain_result(
-                        "这首没能排进房间歌单（服务端没接受）。你在手机的一起听里手动加一下，"
-                        "加进来之后我就能切。"
-                    )
-                    return
-                snap = fresh
-            ids = [str(x) for x in (snap.get("ids") or [])]
+            anchor = str(snap.get("songId") or "")
+            if anchor == sid:
+                yield event.plain_result("已经在播放这首歌了。")
+                return
+
+            def place(live):
+                if when == "next" and anchor and anchor not in live:
+                    raise TogetherError("当前歌曲已变化，请重新排队。")
+                live = [x for x in live if x != sid]
+                index = len(live) if when == "end" else (live.index(anchor) + 1 if anchor else 0)
+                live.insert(index, sid)
+                return live
+
+            ids = await self.engine.host_edit_list(place, lambda live: sid in live and place(live) == live)
+            await self._persist_host()
             pos_txt = "第 {} 首".format(ids.index(sid) + 1) if sid in ids else "队列里"
             where = "下一首" if when == "next" else "列表最后"
             yield event.plain_result(
@@ -3077,9 +2634,6 @@ class NeteaseTogetherPlugin(Star):
             command(string): pause / resume / next / prev / seek 之一
             seconds(number): 仅 seek 时使用，跳到第几秒
         """
-        if not self._llm_enabled():
-            yield event.plain_result("网易云工具未启用。")
-            return
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
@@ -3180,21 +2734,20 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
+        if not self._is_admin(event):
+            yield event.plain_result("仅管理员可使用此功能。")
+            return
         deny = self._deny_write(event)
         if deny:
             yield event.plain_result(deny)
             return
         if self.engine.is_host:
+            if not self._owner:
+                await self._bind(event, self.engine.host_room_id)
             links = self.engine.host_links()
-            owner = str(await self._kv_get("room_owner", "") or "")
-            umo = str(getattr(event, "unified_msg_origin", "") or "")
-            extra = ""
-            if owner and umo and owner != umo:
-                extra = (
-                    "\n（这个房间是在另一个会话里建的。想在这个会话里独占，发「/一起听 接管」。）"
-                )
-            umo0 = str(getattr(event, "unified_msg_origin", "") or "")
+            umo0 = origin(event)
             title0 = "一起听歌"
+            snap0 = {}
             try:
                 snap0 = await self.engine.snapshot(self.engine.host_room_id)
                 title0 = str((snap0.get("song") or {}).get("name") or title0)
@@ -3210,37 +2763,37 @@ class NeteaseTogetherPlugin(Star):
                 self.engine.host_room_id,
             )
             yield event.plain_result(
-                "房间已经开着了：{}\n{}{}".format(
+                "房间已经开着了：{}\n{}".format(
                     self.engine.host_room_id,
                     "上面那张卡片点开就能进。" if card0 else "链接：" + links["official"],
-                    extra,
                 )
             )
             return
         try:
-            info = await self.engine.host_create()
-            self._room_id = info["roomId"]
-            await self._kv_set("room_id", info["roomId"])
-            await self._kv_set(
-                "room_owner", str(getattr(event, "unified_msg_origin", "") or "")
-            )
-            await self._persist_host()
-            note = ""
+            info = await self._create_room(event)
+        except (TogetherError, NcmError) as exc:
+            yield event.plain_result("建房失败：{}".format(exc))
+            return
+        note = ""
+        try:
             if song:
                 found, _ = await self._song_from_query(song)
                 if found:
                     await self.engine.host_set_song(
                         found["id"], int(found.get("duration") or 0)
                     )
+                    await self._persist_host()
                     note = "\n第一首：{} — {}".format(found["name"], artist_text(found))
-        except (TogetherError, NcmError) as exc:
-            yield event.plain_result("建房失败：{}".format(exc))
-            return
+                else:
+                    note = "\n没找到指定的歌曲，可以进房再点。"
+        except (TogetherError, NcmError):
+            note = "\n首曲未能加入，房间已建好。"
         # 建房必须顺手把邀请卡片推出去：模型走的是这条路，
         # 之前只在 /一起听 建房 里发卡片，所以用户「开个房间」永远只收到一条裸链接。
         song_title = "一起听歌"
         if song:
             song_title = song
+        snap = {}
         try:
             snap = await self.engine.snapshot(info["roomId"])
             song_title = str((snap.get("song") or {}).get("name") or song_title)
@@ -3272,6 +2825,10 @@ class NeteaseTogetherPlugin(Star):
         """读取一起听房间当前播放位置对应的歌词，并给出后面几句。用户问「唱到哪句了」时使用。"""
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
+            return
+        deny = self._room_denied(event)
+        if deny:
+            yield event.plain_result(deny)
             return
         try:
             snapshot = await self.engine.current_lyric(await self._room())
@@ -3310,15 +2867,28 @@ class NeteaseTogetherPlugin(Star):
         if deny:
             yield event.plain_result(deny)
             return
+        if not self.engine.is_host:
+            yield event.plain_result("客人不能修改房间队列。")
+            return
         action = (action or "").strip().lower()
         try:
-            outcome = await self.engine.list_edit(
-                await self._room(), action, song_id=song_id, position=position, mode=mode
-            )
+            if action in ("remove", "del", "删", "删除"):
+                ids = await self.engine.host_remove_song(song_id)
+            elif action in ("clear", "清空"):
+                ids = await self.engine.host_clear_list()
+            elif action in ("move", "拖", "移动") and int(position) > 0:
+                ids = await self.engine.host_move_song(song_id, int(position) - 1)
+            elif action in ("mode", "模式"):
+                table = {"random": "RANDOM", "order": "ORDER_LOOP", "single": "SINGLE_LOOP",
+                         "随机": "RANDOM", "顺序": "ORDER_LOOP", "单曲": "SINGLE_LOOP"}
+                await self.engine.host_set_mode(table.get(mode, mode))
+                ids = []
+            else:
+                raise TogetherError("操作或位置无效。")
+            await self._persist_host()
         except (TogetherError, NcmError) as exc:
             yield event.plain_result("改歌单失败：{}".format(exc))
             return
-        ids = outcome.get("ids") or []
         if action in ("remove", "del", "删", "删除"):
             yield event.plain_result("删掉了，歌单还剩 {} 首。".format(len(ids)))
         elif action in ("clear", "清空"):
@@ -3327,7 +2897,7 @@ class NeteaseTogetherPlugin(Star):
             index = ids.index(song_id) + 1 if song_id in ids else "?"
             yield event.plain_result("挪到第 {} 位了，共 {} 首。".format(index, len(ids)))
         else:
-            yield event.plain_result("播放模式换成 {} 了。".format(outcome.get("playMode")))
+            yield event.plain_result("播放模式换成 {} 了。".format(mode))
 
 
     @filter.llm_tool(name="netease_search_music")
@@ -3708,6 +3278,9 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
+        if not self._private_admin(event):
+            yield event.plain_result("仅管理员私聊可用。")
+            return
         try:
             song, _cand = await self._song_from_query(keyword)
         except NcmError as exc:
@@ -3739,6 +3312,9 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
+        if not self._is_admin(event):
+            yield event.plain_result("仅管理员可使用此功能。")
+            return
         deny = self._deny_write(event)
         if deny:
             yield event.plain_result(deny)
@@ -3765,7 +3341,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -3791,7 +3367,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -3824,7 +3400,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -3841,6 +3417,7 @@ class NeteaseTogetherPlugin(Star):
         except NcmError as exc:
             yield event.plain_result("操作失败：{}".format(exc))
             return
+        await self._comp.liked(event, song["id"], bool(like))
         yield event.plain_result(
             "{}了《{}》。".format("喜欢" if like else "取消喜欢", song.get("name"))
         )
@@ -4033,7 +3610,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -4053,7 +3630,7 @@ class NeteaseTogetherPlugin(Star):
         plan.append("")
         plan.append("回「确认」我就改，回别的就作废。")
         self._set_pending(
-            str(getattr(event, "unified_msg_origin", "") or ""),
+            self._pending_key(event),
             "profile",
             {"nickname": nickname.strip(), "signature": signature.strip()},
             "\n".join(plan),
@@ -4072,7 +3649,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -4084,7 +3661,7 @@ class NeteaseTogetherPlugin(Star):
             "私密" if private else "公开", title
         )
         self._set_pending(
-            str(getattr(event, "unified_msg_origin", "") or ""),
+            self._pending_key(event),
             "playlist_create",
             {"name": title, "private": bool(private)},
             plan,
@@ -4120,7 +3697,7 @@ class NeteaseTogetherPlugin(Star):
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
-        deny = self._deny_write(event)
+        deny = self._deny_private_read(event)
         if deny:
             yield event.plain_result(deny)
             return
@@ -4163,7 +3740,7 @@ class NeteaseTogetherPlugin(Star):
             target.get("count") or 0,
         )
         self._set_pending(
-            str(getattr(event, "unified_msg_origin", "") or ""),
+            self._pending_key(event),
             "playlist_add",
             {"playlist_id": target["id"], "query": query.strip()},
             plan,
@@ -4172,7 +3749,10 @@ class NeteaseTogetherPlugin(Star):
 
     async def _gen_tool_confirm_write(self, event: AstrMessageEvent):
         """执行刚才待确认的写操作（改昵称、建歌单、加歌）。用户回「确认」时用。"""
-        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if not self._llm_enabled() or not self._private_admin(event) or not CONFIRM_PATTERN.fullmatch(event.message_str.strip()):
+            yield event.plain_result("需要本人在管理员私聊中明确确认。")
+            return
+        umo = self._pending_key(event)
         item = self._take_pending(umo)
         if not item:
             yield event.plain_result("没有待确认的操作，或者已经过期了。")
@@ -4359,6 +3939,35 @@ class NeteaseTogetherPlugin(Star):
             like(boolean): true 喜欢，false 取消
         """
         return await self._collect_tool(self._gen_tool_like(event, keyword=keyword, like=like))
+
+    @filter.llm_tool(name="netease_listening_memory")
+    async def tool_listening_memory(self, event: AstrMessageEvent, period: str = "累计"):
+        """查看本次会话上次一起听的统计和最近歌曲。
+
+        Args:
+            period(string): 累计、日报或周报
+        """
+        if not self._llm_enabled() or not self._is_admin(event):
+            return "仅限管理员且需要启用 AI 工具。"
+        if not self._private_admin(event) and origin(event) != self._owner:
+            return "请回到绑定会话。"
+        return await self._comp.report(event, period if period in ("日报", "周报") else "记忆")
+
+    @filter.llm_tool(name="netease_choose_next")
+    async def tool_choose_next(self, event: AstrMessageEvent, mood: str = ""):
+        """由 AI 从每日推荐中挑选一首排在下一首，不打断当前播放。
+
+        Args:
+            mood(string): 听歌心情，可留空
+        """
+        if not self._llm_enabled() or not self._is_admin(event) or origin(event) != self._owner:
+            return "仅绑定会话的管理员可以选歌。"
+        try:
+            return await self._comp.report(event, "选歌", mood)
+        except (TogetherError, NcmError, ValueError):
+            return "选歌时房间或队列已变化，请重试。"
+
+
 
 
 # --------------------------------------------------------------------------- #

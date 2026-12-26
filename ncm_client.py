@@ -1326,6 +1326,9 @@ class NcmClient:
         self._require_login("一起听")
         data = await self._api_post("/api/listen/together/status/get", {})
         payload = data.get("data") or {}
+        if (not isinstance(payload, dict) or not isinstance(payload.get("inRoom"), (bool, int))
+                or (payload["inRoom"] and not (payload.get("roomInfo") or {}).get("roomId"))):
+            raise NcmError("房间状态暂不可用，保留原房间。")
         return {
             "inRoom": bool(payload.get("inRoom")),
             "roomInfo": payload.get("roomInfo") or {},

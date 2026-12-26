@@ -52,11 +52,8 @@ class TogetherEngine:
         self.client = client
         self.logger = logger
         self.heartbeat_interval = max(2.0, float(heartbeat_interval or 3.0))
-        # 房间硬寿命 30 分钟（服务端 effectiveDurationMs=1800000，心跳续不了），
-        # 默认 28 分钟时主动换房，避免对方在正听着的时候被服务端踢出去。
+        # 空房超时只影响无人陪听的房间。
         self.room_max_age = max(0.0, float(room_max_age or 0))
-        self._rotation_notice: Optional[Dict[str, Any]] = None
-        self._rotation_warned = False
         # 没人听的时候不要 24 小时空转开房：空闲超过 idle_grace 就让房间自然结束
         self.last_activity = time.time()
         self.idle_grace = 900.0
@@ -85,6 +82,8 @@ class TogetherEngine:
         self._host: Optional[Dict[str, Any]] = None
         self._host_dead = False
         self._host_task: Optional[asyncio.Task] = None
+        self._last_presence_check = 0.0
+        self._queue_lock = asyncio.Lock()
 
     # -- 基础 -------------------------------------------------------------- #
     async def my_uid(self) -> str:
@@ -118,13 +117,16 @@ class TogetherEngine:
             raise TogetherError("房间号格式不对，应该是邀请链接里 roomId= 后面那一串。")
         if not inviter_id.isdigit():
             raise TogetherError("邀请人 ID 必须是纯数字（对方的网易云账号 ID）。")
+        if self.is_host:
+            raise TogetherError("请先退出自建房间。")
         data = await self.client.together_accept(room_id, inviter_id)
+        self._host_dead = self._idle_closed = False
         # 接受后立刻读一次快照，确认真的进房了
         snapshot = await self.snapshot(room_id)
         if not snapshot.get("songId") and not snapshot.get("ids"):
-            raise TogetherError(
-                "接口返回成功但房间是空的，邀请可能已失效（一起听房间需要对方保持在线）。"
-            )
+            current = await self.current_room()
+            if current["roomId"] != room_id:
+                raise TogetherError("尚未确认进入房间，请检查邀请是否有效。")
         # 进房瞬间对方往往已经播了一半，而手机端从 0:00 开始放——差一句歌词。
         # 报一条 GOTO 把进度对齐到房间当前位置。
         if self.join_sync_progress:
@@ -525,9 +527,16 @@ class TogetherEngine:
             else:
                 data = await self.client.together_status()
         except Exception:
-            data = {}
+            return {"unknown": True}
+        if not isinstance(data, dict):
+            return {"unknown": True}
         room = (data or {}).get("data") if isinstance((data or {}).get("data"), dict) else (data or {})
         room_info = (room or {}).get("roomInfo") or {}
+        if not isinstance(room_info.get("roomUsers"), list) or not room_info["roomUsers"]:
+            return {"unknown": True}
+        expected = self.host_room_id or (snapshot or {}).get("roomId")
+        if expected and room_info.get("roomId") and str(room_info["roomId"]) != str(expected):
+            return {"unknown": True}
         users = [
             {
                 "userId": str(u.get("userId") or ""),
@@ -551,10 +560,8 @@ class TogetherEngine:
             info["partner"] = partner
             info["partnerId"] = partner["userId"]
             self.touch()  # 有人在听，别收摊
-        elif snapshot is not None:
-            info["together"] = bool(snapshot.get("together"))
-            info["partner"] = snapshot.get("partner") or {}
-            info["partnerId"] = snapshot.get("partnerId") or ""
+        else:
+            info.update(together=False, partner={}, partnerId="")
         return info
 
     def _cache_put(self, key: str, value: Dict[str, Any], limit: int = 300) -> None:
@@ -1014,81 +1021,53 @@ class TogetherEngine:
         return await self.goto(room_id, ids[index], allow_add=False)
 
     async def host_rotate(self) -> Optional[Dict[str, Any]]:
-        """房间 30 分钟硬过期（心跳续不了），快到点了主动换一个新的。
-
-        服务端建房时返回 effectiveDurationMs=1800000，实测第 30 分钟整房间必定消失，
-        心跳一直在发也没用。所以到 28 分钟左右自己先结束、再建一个，
-        把新链接推给订阅者——反正 30 分钟一到对方也一样会被踢出去。
-        """
-        old_room = self.host_room_id
-        if not old_room:
+        """交给独立维护任务换房，避免心跳协程取消或等待自身。"""
+        if not self.is_host:
             return None
-        await self.stop_host_loop()
+        old = self.host_room_id
+        self._lost_room = self.host_state()
+        await self.leave(old)
         try:
-            await self.client.host_room_end(old_room)
-        except Exception:  # 已经死了就算了
-            pass
-        self._host = None
-        self._clock.pop(old_room, None)
-        info = await self.host_create()
-        self._rotation_notice = {
-            "oldRoomId": old_room,
-            "roomId": info["roomId"],
-            "links": info["links"],
-            "at": time.time(),
-        }
-        return self._rotation_notice
-
-    def take_rotation(self) -> Optional[Dict[str, Any]]:
-        """取一次「刚换过房间」的通知，取完清空（供上层推送用）。"""
-        notice, self._rotation_notice = self._rotation_notice, None
-        return notice
+            info = await self.host_create()
+        except Exception:
+            self._host_dead = True
+            raise
+        return {"oldRoomId": old, **info}
 
     def touch(self) -> None:
         """记一次「有人在用」。用于判断空闲能不能收摊。"""
         self.last_activity = time.time()
 
-    async def _worth_keeping(self) -> bool:
-        """到换房点时先问一句：现在真的有人在听吗？
+    async def idle_action(self) -> str:
+        """只对确认空闲的房间操作。成员接口失败时保持心跳。"""
+        if not self._host or not self.room_max_age:
+            return ""
+        now = time.time()
+        if now - self._host["createdAt"] < self.room_max_age:
+            return ""
+        if now - self._last_presence_check < 30:
+            return ""
+        self._last_presence_check = now
+        info = await self.presence()
+        if info.get("unknown") or info.get("partner") or not info.get("users"):
+            return ""
+        if len(info["users"]) != 1 or info["users"][0]["userId"] != self._host["creatorId"]:
+            return ""
+        return "close" if now - self.last_activity > self.idle_grace else "rotate"
 
-        实测结论（2026-11）：
-          · 房间里有第二个人（CONNECTED、2 人）→ 房间活过 30 分钟没问题，不需要换
-          · 只有自己一个人挂着 → 第 30 分钟整房间必死，心跳救不了
-        所以换房只针对「空房间」，有人在听就不动。
-        """
-        try:
-            info = await self.presence()
-        except Exception:
-            info = {}
-        return bool((info or {}).get("partner"))
-
-    def take_rotation_warning(self, within: float = 150.0) -> bool:
-        """剩余寿命进入 within 秒时返回 True 一次（提醒用），之后不再重复。"""
-        if not self._host or self._rotation_warned:
-            return False
-        left = self.room_time_left
-        if 0 < left <= within:
-            self._rotation_warned = True
-            return True
-        return False
-
-    @property
-    def room_time_left(self) -> float:
-        """当前房间还剩多少秒（30 分钟上限）。"""
-        if not self._host:
-            return 0.0
-        created = float(self._host.get("createdAt") or 0)
-        if not created:
-            return 0.0
-        return max(0.0, 1800.0 - (time.time() - created))
 
     async def leave(self, room_id: str) -> Dict[str, Any]:
         if self._host and str(self._host.get("roomId")) == str(room_id):
             await self.stop_host_loop()
-            data = await self.client.host_room_end(room_id)
+            try:
+                data = await self.client.host_room_end(room_id)
+            except BaseException:
+                self.start_host_loop()
+                raise
             self._host = None
         else:
             data = await self.client.together_end(room_id)
+        self._host_dead = self._idle_closed = False
         self._clock.pop(room_id, None)
         return data
 
@@ -1126,6 +1105,7 @@ class TogetherEngine:
             "songId": str(self._host.get("songId") or ""),
             "status": str(self._host.get("status") or "PLAY"),
             "durationMs": int(self._host.get("durationMs") or 0),
+            "createdAt": self._host.get("createdAt", time.time()),
         }
 
     def restore_host(self, state: Dict[str, Any]) -> bool:
@@ -1142,7 +1122,7 @@ class TogetherEngine:
             "songId": str(state.get("songId") or ""),
             "status": str(state.get("status") or "PLAY"),
             "durationMs": int(state.get("durationMs") or 0),
-            "createdAt": time.time(),
+            "createdAt": float(state.get("createdAt") or time.time()),
         }
         self._clock.pop(room_id, None)
         return True
@@ -1165,11 +1145,19 @@ class TogetherEngine:
         }
 
     async def host_create(self) -> Dict[str, Any]:
+        if self.is_host:
+            return {"roomId": self.host_room_id, "creatorId": self._host["creatorId"],
+                    "alreadyInRoom": True, "links": self.host_links(),
+                    "songIds": list(self._host.get("songIds", []))}
         info = await self.client.host_room_create()
         room_id = str(info.get("room_id") or "")
         if not room_id:
             raise TogetherError("建房失败：服务端没有返回 roomId。")
+        if info.get("already_in_room"):
+            raise TogetherError("账号已有房间，请检查其他实例，确认后用 /一起听 接管。")
         creator = str(info.get("creator_id") or "") or await self.my_uid()
+        self._idle_closed = False
+        self.touch()
         self._host = {
             "roomId": room_id,
             "creatorId": creator,
@@ -1183,7 +1171,6 @@ class TogetherEngine:
         }
         self._clock.pop(room_id, None)
         self._host_dead = False
-        self._rotation_warned = False
         try:
             snapshot = await self.host_refresh_playlist()
         except Exception:  # 空房间读快照可能报错，不影响建房本身
@@ -1200,6 +1187,8 @@ class TogetherEngine:
 
     async def host_attach(self, room_id: str, creator_id: str = "") -> Dict[str, Any]:
         """接管一个已经存在的自建房间（例如进程重启后）。"""
+        self._host_dead = self._idle_closed = False
+        self.touch()
         self._host = {
             "roomId": str(room_id),
             "creatorId": str(creator_id or "") or await self.my_uid(),
@@ -1212,7 +1201,11 @@ class TogetherEngine:
             "createdAt": time.time(),
         }
         self._clock.pop(str(room_id), None)
-        snapshot = await self.host_refresh_playlist()
+        try:
+            snapshot = await self.host_refresh_playlist()
+        except BaseException:
+            self._host = None
+            raise
         self.start_host_loop()
         return {"roomId": str(room_id), "links": self.host_links(), "snapshot": snapshot}
 
@@ -1231,6 +1224,12 @@ class TogetherEngine:
         return snapshot
 
     async def host_edit_list(
+        self, mutate: Any, verify: Any, retries: int = 2
+    ) -> List[str]:
+        async with self._queue_lock:
+            return await self._host_edit_list(mutate, verify, retries)
+
+    async def _host_edit_list(
         self, mutate: Any, verify: Any, retries: int = 2
     ) -> List[str]:
         """读最新歌单 → mutate(ids) → 写回 → 回读 verify。
@@ -1311,15 +1310,25 @@ class TogetherEngine:
         mode = (mode or "").strip().upper()
         if mode not in ("ORDER_LOOP", "RANDOM", "SINGLE_LOOP"):
             raise TogetherError("播放模式只能是 ORDER_LOOP / RANDOM / SINGLE_LOOP。")
-        ids = await self.host_edit_list(lambda ids: ids, lambda live: True)
-        version = int(time.time() * 1000)
-        await self.client.host_sync_list(
-            self.host_room_id, await self.my_uid(), ids, version, play_mode=mode
-        )
-        self._host["playMode"] = mode
+        if not self._host:
+            raise TogetherError("只有房主可以改播放模式。")
+        async with self._queue_lock:
+            fresh = await self.host_refresh_playlist()
+            ids = list(fresh.get("ids") or [])
+            version = int(time.time() * 1000)
+            await self.client.host_sync_list(
+                self.host_room_id, await self.my_uid(), ids, version, play_mode=mode
+            )
+            self._host["playMode"] = mode
         return mode
 
     async def host_set_song(
+        self, song_id: str, duration_ms: int = 0
+    ) -> Dict[str, Any]:
+        async with self._queue_lock:
+            return await self._host_set_song(song_id, duration_ms)
+
+    async def _host_set_song(
         self, song_id: str, duration_ms: int = 0
     ) -> Dict[str, Any]:
         """把歌放进房间歌单并切过去（房主视角，等价「加歌 / 切歌」）。"""
@@ -1523,11 +1532,13 @@ class TogetherEngine:
         if not self._host:
             raise TogetherError("当前没有自建房间。")
         # 每 15 秒跟服务端对一次账：对方暂停/切歌/拖进度，这里才反映得出来
+        snap = {}
         if time.time() - self._last_status_sync >= self.status_sync_interval:
-            await self.host_sync_status()
+            snap = await self.host_sync_status()
         # 对方的手机在放歌时，绝不能用本地时钟自己切歌——那样会把人家的进度顶掉
         if not self.partner_active():
-            await self.host_maybe_advance()
+            if await self.host_maybe_advance():
+                snap = {}
 
         song = self._host.get("songId") or 0
         status = str(self._host.get("status") or "PLAY")
@@ -1539,7 +1550,7 @@ class TogetherEngine:
         # 于是出现「bot 说在放 ♡⁺，主人耳朵里是另一首」。
         # 现在：每次心跳前先读服务端真实状态，原样报回去。
         try:
-            snap = await self.snapshot(self.host_room_id)
+            snap = snap or await self.snapshot(self.host_room_id)
             real = str(snap.get("songId") or "")
             if real:
                 song = real
@@ -1592,6 +1603,8 @@ class TogetherEngine:
         body = (data or {}).get("data") or {}
         if not isinstance(body, dict):
             return True
+        if "inRoom" not in body:
+            return True
         if not body.get("inRoom"):
             return False
         room = body.get("roomInfo") or {}
@@ -1607,43 +1620,6 @@ class TogetherEngine:
                 try:
                     await self.host_beat()
                     fails = 0
-                    # 30 分钟硬过期：提前换房，别等对方被踢
-                    if self.room_max_age:
-                        age = time.time() - float(self._host.get("createdAt") or 0)
-                        if age >= self.room_max_age:
-                            if await self._worth_keeping():
-                                # 有人在听 —— 房间能一直活下去，不用换
-                                continue
-                            # 空房间：到点必死，先看还有没有人刚在活动
-                            if time.time() - self.last_activity > self.idle_grace:
-                                if self.logger is not None:
-                                    try:
-                                        self.logger.info(
-                                            "[netease] 房间到期且没人在听，收摊（不再自动重建）"
-                                        )
-                                    except Exception:
-                                        pass
-                                self._host = None
-                                self._idle_closed = True
-                                break
-                            if self.logger is not None:
-                                try:
-                                    self.logger.info(
-                                        "[netease] 房间挂了 {:.0f} 分钟，主动换新房间".format(age / 60)
-                                    )
-                                except Exception:
-                                    pass
-                            try:
-                                await self.host_rotate()
-                            except Exception as exc:
-                                if self.logger is not None:
-                                    try:
-                                        self.logger.warning(
-                                            "[netease] 换房失败: %s", exc
-                                        )
-                                    except Exception:
-                                        pass
-                            continue
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1653,7 +1629,7 @@ class TogetherEngine:
                             self.logger.warning("[netease] 一起听心跳失败: %s", exc)
                         except Exception:
                             pass
-                    # 连续失败 5 次（约 15 秒）就别再空转了，房间大概率已经没了
+                    # 有界退避，断网时不持续重试。
                     if fails >= 5:
                         if self.logger is not None:
                             try:
@@ -1664,10 +1640,11 @@ class TogetherEngine:
                                 )
                             except Exception:
                                 pass
+                        self._lost_room = self.host_state()
                         self._host = None
                         self._host_dead = True
                         break
-                await asyncio.sleep(max(2.0, float(interval)))
+                await asyncio.sleep(max(2.0, float(interval)) * min(4, 2 ** fails))
         except asyncio.CancelledError:
             pass
 

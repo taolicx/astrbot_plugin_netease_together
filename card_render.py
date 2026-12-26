@@ -10,7 +10,7 @@ from __future__ import annotations
 import glob
 import io
 import os
-from typing import Any, Optional
+from typing import Optional
 
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -26,7 +26,11 @@ except Exception:  # pragma: no cover
 W, H = 900, 640
 
 # 容器里能用的中文字体，按优先级排。不同机器装的中文包不一样，全都试一遍。
+FONT_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 FONT_CANDIDATES = (
+    os.path.join(os.path.dirname(__file__), "assets", "*.tt*"),
+    *(os.path.join(FONT_DIR, f) for f in ("msyh.ttc", "simhei.ttf", "simsun.ttc",
+                                          "NotoSansCJK*.ttc", "SourceHanSans*.otf")),
     "/AstrBot/data/plugins/astrbot_plugin_netease_together/assets/*.ttf",
     "/AstrBot/data/plugins/astrbot_plugin_netease_together/assets/*.ttc",
     "/AstrBot/data/plugins/astrbot_plugin_qzone_ultra/qzone_bridge/assets/fonts/*Regular*.ttf",
@@ -40,6 +44,7 @@ FONT_CANDIDATES = (
 )
 
 BOLD_CANDIDATES = (
+    os.path.join(FONT_DIR, "msyhbd.ttc"),
     "/AstrBot/data/plugins/astrbot_plugin_netease_together/assets/*Bold*.tt*",
     "/AstrBot/data/plugins/astrbot_plugin_qzone_ultra/qzone_bridge/assets/fonts/*SemiBold*.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -47,6 +52,16 @@ BOLD_CANDIDATES = (
 )
 
 _font_path_cache: dict = {}
+
+
+def set_font(path: str):
+    _font_path_cache.clear()
+    if path and os.path.isfile(path) and ImageFont is not None:
+        try:
+            ImageFont.truetype(path, 24)
+        except OSError:
+            return
+        _font_path_cache.update(regular=path, bold=path)
 
 
 def _find_font(bold: bool = False) -> Optional[str]:
@@ -147,7 +162,7 @@ def render_card(
     cover: Optional[bytes] = None,
 ) -> Optional[bytes]:
     """生成 900x640 的邀请卡 PNG，返回字节。失败返回 None。"""
-    if Image is None or qrcode is None:
+    if Image is None or qrcode is None or not _find_font():
         return None
 
     img = _background(cover)
@@ -214,7 +229,7 @@ def render_card(
         img.paste(qr_img, (630, 318))
         draw.text((612, 548), "扫码进房间", font=f_qr, fill=(255, 255, 255, 210))
     except Exception:
-        pass
+        return None
 
     draw.text(
         (60, 590),

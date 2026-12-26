@@ -19,10 +19,10 @@
     "hint": "如果你不想改 AstrBot 全局 admins_id，就直接把自己的账号 ID 填这里，一行一个。填了这些 ID 的人等于超级管理员。"
   },
   "write_admin_only": {
-    "description": "兼容旧版本保留；写操作始终仅管理员可用",
+    "description": "旧版权限字段（已停用）",
     "type": "bool",
     "default": true,
-    "hint": "保留旧配置兼容。所有会修改网易云账号或一起听房间的操作固定要求管理员权限。"
+    "hint": "兼容旧版本。账号写入仍需管理员，房间控制可单独指定授权用户。"
   },
   "max_search": {
     "description": "单次搜索结果条数",
@@ -58,19 +58,19 @@
     "description": "注册 LLM 工具",
     "type": "bool",
     "default": true,
-    "hint": "开启后，大模型可以调用搜索歌词和房间控制工具；账号私有信息仅管理员可读，写操作始终仅管理员可用。"
+    "hint": "允许调用音乐工具。AI 主动陪听、自动选歌和上下文注入有各自开关。"
   },
   "auto_watch": {
     "description": "自动陪听播报",
     "type": "bool",
     "default": false,
-    "hint": "开启后后台轮询房间，换歌时向「/一起听 订阅」过的会话推送歌名和第一句歌词。"
+    "hint": "启用后仅推送给绑定且执行过 /一起听 订阅 的会话。"
   },
   "inject_room_context": {
     "description": "把一起听实时状态注入对话上下文",
     "type": "bool",
     "default": true,
-    "hint": "开启后每轮对话前会把「现在放什么歌、到第几秒、谁在陪你听」写进模型上下文，用户随口说「这首不错」「切了吧」时模型不用调工具也知道在说什么。10 秒缓存，不会每条消息都请求接口。"
+    "hint": "仅在绑定会话中为管理员及授权用户注入当前歌曲、进度和陪听昵称。"
   },
   "http_proxy": {
     "description": "HTTP 代理（可选）",
@@ -94,16 +94,16 @@
     "description": "空房间最长等待时间（秒）",
     "type": "int",
     "default": 1680,
-    "hint": "实测（2026-11）：房间里有人一起听时，房间能一直活下去，30 分钟不是上限；只有自己一个人挂着的空房间才会在第 30 分钟整被服务端清掉，心跳救不了。所以这个值只对「空房间」生效：到点且没人进，就换一个新链接。有人在听时不会换房。填 0 关闭自动换房。"
+    "hint": "到期后只有确认无人陪听才会按近期活动换房或收摊；填 0 停用空房检查。"
   },
   "auto_recreate_room": {
     "description": "房间被服务端结束后自动重建",
     "type": "bool",
     "default": true,
-    "hint": "一起听房间有寿命上限，心跳停超过 30 秒或被别的设备顶掉就会结束。打开后会自动重建一个新房间，并把新链接推给订阅者（旧房间的人会被踢，需要点新链接）。"
+    "hint": "先尝试恢复已绑定的自建房间，确认结束后再重建，通知只发至原会话。长期无人房间自然关闭。"
   },
   "auto_watch_interval": {
-    "description": "自动陪听轮询间隔（秒）",
+    "description": "换歌播报最小间隔（秒）",
     "type": "int",
     "default": 25,
     "slider": {
@@ -111,7 +111,7 @@
       "max": 300,
       "step": 5
     },
-    "hint": "不要太频繁，网易云对高频轮询有风控。"
+    "hint": "只限制换歌播报频率，不影响自动恢复、客人回执与共同记忆。"
   },
   "heartbeat_interval": {
     "description": "自建房间心跳间隔（秒）",
@@ -146,7 +146,7 @@
     "description": "本机网易云客户端路径（可选）",
     "type": "string",
     "default": "",
-    "hint": "只有需要「/一起听 建房」时才用。macOS 填 /Applications/NeteaseMusic.app，Windows 填 cloudmusic.exe 全路径。留空则只能作为被邀请方进房。"
+    "hint": "Windows 云服务器通常留空。HTTP 建房无需桌面客户端，只有可选客户端后备方案才用到此配置。"
   },
   "cdp_port": {
     "description": "客户端调试端口",
@@ -175,5 +175,114 @@
       "both"
     ],
     "hint": "image=图片卡(封面+二维码，最稳)；json=ark 卡片(部分客户端报「发送者版本过低」)；both=两种都发"
+  },
+  "room_controllers": {
+    "description": "房间控制授权",
+    "type": "list",
+    "default": [],
+    "hint": "绑定会话中可控制播放和队列的聊天账号 ID，一行一个。建房、邀请和账号操作仍仅管理员可用。"
+  },
+  "room_viewers": {
+    "description": "房间查看授权",
+    "type": "list",
+    "default": [],
+    "hint": "绑定会话中可查看歌曲、成员和进度的聊天账号 ID，一行一个。"
+  },
+  "companion_enabled": {
+    "description": "AI 主动陪听",
+    "type": "bool",
+    "default": true,
+    "hint": "仅向绑定会话发送进场、离场问候和偶尔的换歌感想。需要已配置的聊天模型。"
+  },
+  "chat_chance": {
+    "description": "换歌主动发言概率（%）",
+    "type": "int",
+    "default": 25,
+    "hint": "进出房不受此概率影响，所有主动发言共享冷却和每日上限。",
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    }
+  },
+  "chat_cooldown": {
+    "description": "主动发言最小间隔（秒）",
+    "type": "int",
+    "default": 300,
+    "hint": "同一会话按服务器时间计。",
+    "slider": {
+      "min": 10,
+      "max": 3600,
+      "step": 1
+    }
+  },
+  "chat_daily_limit": {
+    "description": "每日主动发言上限",
+    "type": "int",
+    "default": 8,
+    "hint": "设为 0 可停用主动发言。",
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    }
+  },
+  "memory_enabled": {
+    "description": "共同听歌记忆",
+    "type": "bool",
+    "default": true,
+    "hint": "保存每位陪听对象的时长、播放次数、最近 100 次记录和偏好。关闭后暂停写入。"
+  },
+  "auto_dj": {
+    "description": "AI 自动排下一首",
+    "type": "bool",
+    "default": false,
+    "hint": "仅机器人为房主且两人正在听、队尾没有下一首时，从每日推荐中挑选。会请求模型并修改房间队列。"
+  },
+  "auto_playlist": {
+    "description": "自动同步私密共同歌单",
+    "type": "bool",
+    "default": false,
+    "hint": "启用后在网易云创建私密歌单并同步最近一起听的歌曲，按会话和陪听对象分开。"
+  },
+  "guest_report_interval": {
+    "description": "客人回执间隔（秒）",
+    "type": "int",
+    "default": 8,
+    "hint": "不依赖换歌播报。",
+    "slider": {
+      "min": 5,
+      "max": 30,
+      "step": 1
+    }
+  },
+  "presence_interval": {
+    "description": "房主成员与记忆采样间隔（秒）",
+    "type": "int",
+    "default": 12,
+    "hint": "房主心跳独立运行。",
+    "slider": {
+      "min": 5,
+      "max": 60,
+      "step": 1
+    }
+  },
+  "data_dir": {
+    "description": "数据目录",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用 AstrBot 插件数据目录。可指定服务账号可写的绝对路径，图片保存在 media 子目录。"
+  },
+  "font_path": {
+    "description": "中文字体文件",
+    "type": "string",
+    "default": "",
+    "hint": "可填 .ttf、.ttc 或 .otf 绝对路径。Windows 默认检测微软雅黑、黑体、宋体。"
+  },
+  "let_llm_speak": {
+    "description": "快捷口令使用 AI 回复",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后使用播放状态文本回复。"
   }
 }

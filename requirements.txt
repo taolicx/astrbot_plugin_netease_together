@@ -1,4 +1,3 @@
 aiohttp>=3.9
-# 可选：/ncm 扫码 想把二维码渲染成图片时再装
-# qrcode>=7.4
-# Pillow>=10.0
+qrcode>=7.4
+Pillow>=10.0
