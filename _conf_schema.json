@@ -296,6 +296,12 @@
     "default": "QQ",
     "hint": "QQ 表示绑定的 AstrBot 会话。网易云和双通道会连接房间，接收听友文字。双通道仅同步主动陪听，不转发私聊。"
   },
+  "chat_save_history": {
+    "description": "在 AstrBot 后台聊天列表保存网易云房间对话",
+    "type": "bool",
+    "default": true,
+    "hint": "按机器人、绑定会话和听友隔离，保留最近 1000 条文字。关闭后不再新增镜像，不会清除已有记录或 AstrBot 自身的会话上下文。"
+  },
   "chat_auto_reply": {
     "description": "在网易云房间自动回复听友",
     "type": "bool",

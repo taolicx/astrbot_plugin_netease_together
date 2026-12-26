@@ -1,7 +1,7 @@
 {
   "name": "astrbot-netease-room-chat",
   "private": true,
-  "version": "2.5.1",
+  "version": "2.6.0",
   "type": "module",
   "engines": { "node": ">=22.16 <23" },
   "dependencies": { "node-nim": "10.10.13" }

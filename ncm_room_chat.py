@@ -13,9 +13,11 @@ from astrbot.api import logger
 
 try:
     from . import ncm_im as im
+    from . import ncm_astrbot as bridge
     from .ncm_companion import scope_key, summarize, title_of
 except ImportError:
     import ncm_im as im
+    import ncm_astrbot as bridge
     from ncm_companion import scope_key, summarize, title_of
 
 
@@ -40,7 +42,14 @@ class Session:
 def intent(text):
     """播放操作只接受听友本人明确说出的有限请求，不执行模型输出。"""
     text = re.sub(r"^/?(?:一起听\s+)?(?:麻烦你|请你|请|帮我|给我)?", "", text.strip())
-    text = re.sub(r"[！!。～~]+$", "", text).strip()
+    text = re.sub(r"[！!。～~，,？?]+$", "", text).strip()
+    short = re.fullmatch(
+        r"(?:宝宝[，, ]*)?(?:麻烦你|请你|请|帮我|给我)?(?:切换到?|切到?|换到?|播放)?"
+        r"(下一首|上一首|下一曲|上一曲|切歌|跳过|换一首|换首歌|暂停播放|暂停|继续播放|继续)"
+        r"(?:吧|呀|啊|啦|呗|一下|好吗|可以吗|好不好)*", text
+    )
+    if short:
+        text = short[1].replace("一曲", "一首")
     for kind, words in (
         ("next", ("下一首", "切歌", "跳过", "换一首", "换首歌", "切下一首")),
         ("previous", ("上一首", "切上一首")),
@@ -99,6 +108,9 @@ class RoomChat:
         self.received = self.sent = 0
         self.last_send = ""
         self._send_lock = asyncio.Lock()
+        self.archive_lock = asyncio.Lock()
+        self.archive_error = False
+        self.binding_changed = 0.0
 
     @property
     def node(self):
@@ -116,6 +128,13 @@ class RoomChat:
             line += f" {problem}。"
         if self.enabled:
             line += f" 当前房间收到 {self.received} 条，确认发出 {self.sent} 条。{self.last_send}"
+        if self.enabled:
+            if self.archive_error:
+                line += " 后台聊天记录写入异常，请检查日志。"
+            elif self.p._c("chat_save_history", True):
+                line += " 后台记录已开启。"
+            else:
+                line += " 后台记录已关闭。"
         if problem:
             line += " Windows 请运行 native_chat 下的 install-windows.ps1。"
         return line
@@ -273,7 +292,8 @@ class RoomChat:
         credentials = await p.client.room_im_login()
         self.profile = {k: profile.get(k) for k in ("userId", "nickname", "avatar")}
         own = {key.uid, credentials["accId"]}
-        inbox = asyncio.Queue(maxsize=12)
+        inbox = asyncio.Queue(maxsize=32)
+        pending = set()
         since = int(time.time() * 1000) - 2000
 
         def accept(raw):
@@ -282,11 +302,22 @@ class RoomChat:
                 return
             mid, text = data
             token = (key.room, mid)
-            if token in self.seen or inbox.full():
+            if token in self.seen or self.link is not link:
                 return
             self.seen.append(token)
             self.received += 1
-            inbox.put_nowait((time.monotonic(), text))
+            # 保存已验明发送者的文字，不能等上一轮模型返回后才写入。
+            # 离开房间时等候已接收的写入完成，但绝不执行过时的播放指令。
+            if len(pending) >= 64:
+                self.last_send = "后台写入繁忙，部分消息已跳过。"
+                return
+            write = asyncio.create_task(bridge.archive(self, key, "user", text))
+            pending.add(write)
+            write.add_done_callback(pending.discard)
+            if inbox.full():
+                self.last_send = "消息排队中，部分消息仅记录。"
+                return
+            inbox.put_nowait((time.monotonic(), text, write))
 
         link = self.link = im.Bridge(im.node_path(self.node), accept)
         worker = None
@@ -310,18 +341,26 @@ class RoomChat:
             except asyncio.CancelledError:
                 await cleanup
                 raise
+            finally:
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
     async def _consume(self, key, link, inbox):
         while self.valid(key, link):
-            when, text = await inbox.get()
+            when, text, write = await inbox.get()
+            await asyncio.shield(write)
             if time.monotonic() - when > 45:
                 continue
             try:
                 if not await self.verify(key, link):
                     continue
-                reply = await self.respond(key, link, text)
-                if reply and await self.send(key, link, reply):
-                    self.history.append((text, reply[:500]))
+                if callable(getattr(self.p.context, "get_event_queue", None)):
+                    await bridge.dispatch(self, key, link, text, recorded=True, received_at=when)
+                else:
+                    # 兼容无事件队列的旧版宿主。已入队的事件永不转交给第二个模型。
+                    reply = await self.respond(key, link, text)
+                    if reply and await self.send(key, link, reply):
+                        self.history.append((text, reply[:500]))
             except Exception as exc:
                 self.last_send = "本轮处理失败，未重试。"
                 logger.warning("[netease] 房间消息未完成：%s", type(exc).__name__)
@@ -336,6 +375,7 @@ class RoomChat:
                 if await link.send(data):
                     if self.valid(key, link):
                         self.sent += 1
+                        await bridge.archive(self, key, "bot", text[:500])
                         self.last_send = ""
                         return True
             except Exception as exc:
@@ -508,6 +548,13 @@ class RoomChat:
                     if host
                     else await engine.step(room, forward)
                 )
+            elif action == "seek":
+                seconds = max(0, int(arg))
+                if host:
+                    await engine.host_seek(seconds)
+                else:
+                    await engine.seek(room, seconds)
+                return f"已请求跳转到第 {seconds} 秒。"
             elif action in ("pause", "resume"):
                 playing = action == "resume"
                 result = (

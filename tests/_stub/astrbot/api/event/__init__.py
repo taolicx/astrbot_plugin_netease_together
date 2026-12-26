@@ -13,11 +13,39 @@ class _Result:
 
 class AstrMessageEvent:
     def __init__(self, message_str="", sender_id="10001", role="admin", umo="test:Group:1"):
+        self._extra = {}
+        self.stopped = False
+        if hasattr(sender_id, "sender"):
+            self.message_obj = sender_id
+            self.message_str = message_str
+            self.role = "member"
+            self._sender_id = sender_id.sender.user_id
+            self.session_id = umo
+            self.unified_msg_origin = f"{role.id}:FriendMessage:{umo}"
+            return
         self.message_str = message_str
         self.unified_msg_origin = umo
         self.role = role
         self._sender_id = sender_id
         self.message_obj = None
+
+    def set_extra(self, key, value):
+        self._extra[key] = value
+
+    def get_extra(self, key, default=None):
+        return self._extra.get(key, default)
+
+    def stop_event(self):
+        self.stopped = True
+
+    def is_stopped(self):
+        return self.stopped
+
+    def cleanup_temporary_local_files(self):
+        pass
+
+    async def send(self, message):
+        self._has_send_oper = True
 
     def get_sender_id(self):
         return self._sender_id
@@ -47,6 +75,13 @@ class MessageChain:
 
 
 class _Filter:
+    class CustomFilter:
+        pass
+
+    @staticmethod
+    def custom_filter(*args, **kwargs):
+        return lambda func: func
+
     class EventMessageType:
         ALL = "all"
 

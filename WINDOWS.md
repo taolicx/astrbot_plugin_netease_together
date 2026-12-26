@@ -5,7 +5,7 @@
 ## 安装或更新
 
 1. 在 AstrBot 后台停用旧插件。保留原 AstrBot 数据目录和插件名，不要同时运行两个版本。
-2. 下载 [v2.5.1 Windows x64 专用包](https://github.com/taolicx/astrbot_plugin_netease_together/releases/download/v2.5.1/astrbot_plugin_netease_together-v2.5.1-windows-x64.zip) 或 [标准包](https://github.com/taolicx/astrbot_plugin_netease_together/releases/download/v2.5.1/astrbot_plugin_netease_together-v2.5.1.zip)，只安装一个版本。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
+2. 下载 [v2.6.0 Windows x64 专用包](https://github.com/taolicx/astrbot_plugin_netease_together/releases/download/v2.6.0/astrbot_plugin_netease_together-v2.6.0-windows-x64.zip) 或 [标准包](https://github.com/taolicx/astrbot_plugin_netease_together/releases/download/v2.6.0/astrbot_plugin_netease_together-v2.6.0.zip)，只安装一个版本。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
 3. 使用启动 AstrBot 的同一个 Python 安装依赖。以下示例假定为源码部署，路径请换成实际目录。整合包用它自带的依赖管理入口或解释器。
 
 ```powershell
@@ -16,7 +16,13 @@ Set-Location 'D:\AstrBot'
 
 4. 在 WebUI 启用插件。管理员私聊发送 `/ncm 状态`，只有未登录时才需 `/ncm 扫码`。用 `/一起听 诊断` 查看版本、绑定和心跳，当前没有房间时再发 `/一起听 建房`。另一账号用手机进房后播放一首歌，约两轮采样后查 `/一起听 记忆`。升级旧房间的操作见 [README](README.md)。
 
-从 v2.4.x 或 v2.5.0 升级时保留原数据目录。AstrBotLauncher 沿用已有启动方式。没有开启原生聊天时，插件仍可使用原来的 HTTP 一起听与 QQ 陪听。
+从 v2.4.x 或 v2.5.x 升级时保留原数据目录。AstrBotLauncher 沿用已有启动方式。没有开启原生聊天时，插件仍可使用原来的 HTTP 一起听与 QQ 陪听。
+
+### 共享私聊人设与后台记录
+
+建议使用已验证的 AstrBot 4.29.4。升级不会自动把听友当成 QQ 用户。先告知听友后台默认会保存文字。管理员在准备共享的 QQ 私聊里开通聊天并建房，等手机加入且聊天已连接，发 `/一起听 聊天 绑定`。确认是自己手机账号后，按提示回复包含网易云用户 ID 的完整命令。取消共享用 `/一起听 聊天 解绑`。
+
+在 WebUI 的「聊天」中查看「网易云一起听 · 听友 …」。切换到双通道不会清除已有会话。只在原生房间回发聊天，配置项 `chat_save_history` 可关闭以后的后台记录副本。人设与工具的可用性取决于原私聊所选模型、人格和权限。详见 [共享说明](README.md#让网易云和-qq-使用同一段对话)。
 
 ### 排查 488
 
