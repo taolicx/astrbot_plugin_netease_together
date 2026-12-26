@@ -365,3 +365,179 @@ class NativePipeline(unittest.IsolatedAsyncioTestCase):
         await bridge.archive(self.n, self.key, "bot", "之后")
         self.assertTrue(self.n.archive_error)
         self.assertEqual(len(self.history.entries), 1)
+
+    def fake_lrc(self, at=12.25):
+        self.p.engine.snapshot.return_value = dict(SONG, elapsed=at, duration=90)
+        self.p.client.lyric = AsyncMock(
+            return_value={
+                "lyric": "[00:02]作曲：TEST\n[00:04.20]STUB_A\n[00:12.25]STUB_B\n[00:15]\n[00:25]STUB_C"
+            }
+        )
+
+    async def prompt_at(self, at, *, event=None, **changes):
+        self.p.engine.snapshot.return_value = dict(SONG, elapsed=at, **changes)
+        req = SimpleNamespace(system_prompt="PERSONA", func_tool=None)
+        await self.p.inject_room_context(event or self.event("这句什么意思"), req)
+        return req.system_prompt
+
+    async def test_timed_lyric_uses_position_not_first_or_future(self):
+        self.fake_lrc()
+        a = await self.prompt_at(12.249)
+        b = await self.prompt_at(12.25)
+        self.assertIn("STUB_A", a)
+        self.assertNotIn("STUB_B", a)
+        self.assertIn("STUB_B", b)
+        self.assertNotIn("STUB_A", b)
+        self.assertNotIn("STUB_C", b)
+        self.assertIn("0:12", b)
+        self.assertTrue(b.startswith("PERSONA"))
+        self.p.client.lyric.assert_awaited_once_with("101")
+
+    async def test_no_premature_or_false_lyric(self):
+        self.fake_lrc()
+        for at in [0, 2.4, 15, 20, 45, 90, -1, None, float("nan")]:
+            with self.subTest(at=at):
+                prompt = await self.prompt_at(at, duration=90)
+                self.assertNotIn("STUB_", prompt)
+                self.assertNotIn("作曲：TEST", prompt)
+        self.assertNotIn("STUB_", await self.prompt_at(5, hostUnknown=True))
+        self.assertNotIn("STUB_", await self.prompt_at(5, roomId="R002"))
+        self.assertNotIn("STUB_", await self.prompt_at(5, songId=""))
+
+    async def test_pause_seek_track_change(self):
+        self.fake_lrc()
+        paused = dict(SONG, elapsed=12.4, playStatus="PAUSE")
+        msg = await self.p.engine.lyric_context(paused)
+        self.assertIn("暂停位置", msg)
+        self.assertIn("STUB_B", msg)
+        self.assertIn("STUB_A", await self.prompt_at(6))
+        self.p.client.lyric.return_value = {"lyric": "[00:05]NEW_TRACK"}
+        changed = await self.prompt_at(6, songId="102")
+        self.assertIn("NEW_TRACK", changed)
+        self.assertNotIn("STUB_", changed)
+        self.assertEqual(self.p.client.lyric.await_count, 2)
+
+    async def test_owner_refreshes_without_reusing_ten_second_prompt(self):
+        self.fake_lrc()
+        self.p.engine.presence.return_value = dict(
+            HERE, partner={"userId": "202", "nickname": "TEST"}
+        )
+        self.assertIn("STUB_A", await self.prompt_at(6, event=self.ev))
+        self.assertIn("STUB_B", await self.prompt_at(12.4, event=self.ev))
+        self.assertEqual(self.p.engine.snapshot.await_count, 2)
+        self.p.engine.presence.assert_awaited_once()
+        self.assertIn("STUB_B", await self.p.tool_current_lyric(self.ev))
+        outsider = AstrMessageEvent(role="member", umo="qq:FriendMessage:999")
+        self.assertEqual(await self.prompt_at(5, event=outsider), "PERSONA")
+        self.assertNotIn("STUB_", await self.p.tool_current_lyric(outsider))
+
+    async def test_current_tool_read_only_and_scoped(self):
+        self.fake_lrc()
+        self.p.cfg["chat_allow_control"] = False
+        name = "netease_together_current_lyric"
+        for shared in [False, True]:
+            if shared:
+                await self.cmd("绑定 202")
+            event = self.event(shared=shared)
+            req = SimpleNamespace(
+                func_tool=SimpleNamespace(
+                    tools=[
+                        SimpleNamespace(name=s)
+                        for s in (name, "netease_together_control", "netease_login_qr")
+                    ]
+                )
+            )
+            await self.p.inject_room_context(event, req)
+            self.assertIn("STUB_B", req.system_prompt)
+            self.assertEqual([tool.name for tool in req.func_tool.tools], [name])
+            self.assertIn("STUB_B", await self.p.tool_current_lyric(event))
+        self.p.engine.presence.return_value = {"unknown": True}
+        self.assertNotIn("STUB_B", await self.p.tool_current_lyric(event))
+        self.p.engine.host_step.assert_not_awaited()
+
+    async def test_room_change_while_loading_drops_result(self):
+        self.fake_lrc()
+
+        async def disconnect(*args):
+            self.n.link = None
+            return {"lyric": "[00:12]STALE"}
+
+        self.p.client.lyric.side_effect = disconnect
+        self.assertNotIn("STALE", await self.p.tool_current_lyric(self.event()))
+
+    async def test_timeout_keeps_normal_prompt_and_recovers(self):
+        self.fake_lrc()
+        self.p.client.lyric.side_effect = asyncio.TimeoutError()
+        result = await self.prompt_at(5)
+        self.assertIn("同步歌词暂不可用", result)
+        self.assertIn("春天", result)
+        self.assertTrue(result.startswith("PERSONA"))
+        self.p.client.lyric.side_effect = None
+        self.assertIn("STUB_A", await self.prompt_at(5))
+
+    async def test_untimed_lyric_not_guessed_or_refetched(self):
+        self.fake_lrc()
+        self.p.client.lyric.return_value = {"lyric": "NO_TIMESTAMP"}
+        for at in (5, 14):
+            msg = await self.prompt_at(at)
+            self.assertIn("没有带时间标记", msg)
+            self.assertNotIn("NO_TIMESTAMP", msg)
+        self.p.client.lyric.assert_awaited_once()
+
+    async def test_injection_switch_is_respected(self):
+        self.fake_lrc()
+        self.p.cfg["inject_room_context"] = False
+        self.assertNotIn("STUB_", await self.prompt_at(5))
+        self.assertEqual(await self.prompt_at(6, event=self.ev), "PERSONA")
+        self.p.client.lyric.assert_not_awaited()
+
+    async def test_proactive_and_legacy_use_current_position(self):
+        self.fake_lrc()
+        c = self.p._comp
+        c.generate = AsyncMock(return_value="SKIP")
+        c.scope, c.sid = "test-scope", "101"
+        await c.chat(c.serial, "对方进房", "春天", self.p.engine.snapshot.return_value)
+        self.assertIn("STUB_B", c.generate.await_args.args[1])
+        await self.n.respond(self.key, self.link, "这句怎么理解")
+        self.assertIn("STUB_B", c.generate.await_args.args[1])
+        self.assertEqual(c.generate.await_count, 2)
+        self.link.send.assert_not_awaited()
+
+    async def test_manual_lyric_marks_only_valid_current_line(self):
+        self.fake_lrc()
+
+        async def command(at):
+            self.p.engine.snapshot.return_value = dict(SONG, elapsed=at)
+            return "".join(
+                x.payload
+                for x in [r async for r in self.p._dispatch_together(self.ev, "歌词")]
+            )
+
+        for at in (0, 2.2, 16, 48):
+            text = await command(at)
+            self.assertNotIn("▶", text)
+            self.assertNotIn("STUB_", text)
+        text = await command(12.25)
+        self.assertIn("STUB_B", next(s for s in text.splitlines() if s.startswith("▶")))
+        self.assertNotIn("STUB_A", text)
+        self.assertIn("STUB_C", text)
+
+    async def test_watcher_does_not_announce_early_or_stale_lines(self):
+        self.fake_lrc()
+        self.p.cfg["auto_watch"] = True
+        await self.p._add_watcher(self.ev)
+        for at in (0, 12.25, 15):
+            await self.p._push_watchers(dict(SONG, elapsed=at))
+        sent = [msg.chain[0].text for _, msg in self.p.context.sent]
+        self.assertEqual(len(sent), 3)
+        self.assertNotIn("STUB_", sent[0])
+        self.assertIn("STUB_B", sent[1])
+        self.assertNotIn("STUB_", sent[2])
+        self.p.client.lyric.assert_awaited_once()
+
+    async def test_instrumental_marker_is_not_a_sung_line(self):
+        self.fake_lrc()
+        self.p.client.lyric.return_value = {"lyric": "[00:00.00]纯音乐，请欣赏"}
+        text = await self.prompt_at(5)
+        self.assertNotIn("纯音乐，请欣赏", text)
+        self.assertIn("没有可靠的歌词行", text)

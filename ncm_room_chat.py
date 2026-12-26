@@ -451,6 +451,8 @@ class RoomChat:
             "本房间最近对话": list(self.history),
             "听友说": text,
         }
+        if p._c("inject_room_context", True):
+            data["歌词定位"] = await p.engine.lyric_context(snap)
         if not self.valid(key, link):
             return ""
         try:

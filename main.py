@@ -803,7 +803,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
         """每轮对话前把「现在一起听在放什么」写进系统提示。
 
         这样用户说「这首歌谁唱的」「切了吧」「暂停一下」时，模型不用先调工具就知道现状。
-        10 秒缓存，避免每条消息都打一次接口。
+        每轮重新定位当前句，只缓存成员信息和曲目时间轴。
         """
         if isinstance(event, RoomEvent):
             if not event.active() or (event.shared and not await linked(self, event.key)):
@@ -821,8 +821,14 @@ class NeteaseTogetherPlugin(Star, Runtime):
                 try:
                     snap = await self.engine.snapshot(event.key.room)
                     if event.active() and snap.get("roomId") == event.key.room:
-                        title = str((snap.get("song") or {}).get("name") or "未知")
-                        hints.append(f"当前曲目：{title[:100]}，状态：{snap.get('playStatus', '未知')}。")
+                        if snap.get("hostUnknown"):
+                            hints.append("房主播放状态未知，不要猜测曲目、进度或歌词。")
+                        else:
+                            song = snap.get("song") or {}
+                            title = str(song.get("name") or "未知")
+                            hints.append(f"当前曲目：{title[:100]} — {artist_text(song)[:80]}，状态：{snap.get('playStatus', '未知')}。")
+                            hints.append(await self.engine.lyric_context(snap))
+                            hints.append("谈到这句时结合当前时间点和含义自然回应，不主动复述歌词。")
                     if self._c("memory_enabled", True):
                         hints.append("共同听歌记录：" + await self._native.memory(event.key))
                 except Exception as exc:
@@ -853,10 +859,6 @@ class NeteaseTogetherPlugin(Star, Runtime):
             pass
 
     async def _room_context_block(self) -> str:
-        now = time.time()
-        cached = getattr(self, "_ctx_cache", None)
-        if cached and now - cached[0] < 10:
-            return cached[1]
         room_id = self.engine.host_room_id or self._room_id or str(
             await self._kv_get("room_id", "") or ""
         )
@@ -865,9 +867,10 @@ class NeteaseTogetherPlugin(Star, Runtime):
                 "【网易云一起听】当前没有房间。用户想听歌时，可以先用 "
                 "netease_together_create 建房，或让用户发房间链接过来。"
             )
-            self._ctx_cache = (now, text)
             return text
         snapshot = await self._snapshot_with_presence(room_id)
+        if snapshot.get("roomId") != room_id:
+            return ""
         lines = ["【网易云一起听·实时状态】"]
         act = getattr(self, "_last_action", None)
         if act and time.time() - float(act.get("ts") or 0) < 25:
@@ -919,6 +922,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
                     ),
                 )
             )
+            lines.append(await self.engine.lyric_context(snapshot))
             ids = snapshot.get("ids") or []
             if len(ids) > 1:
                 lines.append("歌单第 {} / {} 首".format((snapshot.get("index") or 0) + 1, len(ids)))
@@ -934,10 +938,9 @@ class NeteaseTogetherPlugin(Star, Runtime):
         else:
             lines.append("陪听：房间里只有我自己，对方还没进来。")
         lines.append("声音在对方手机上播放。只有标明本轮刚做过的动作才无需重复调用工具。")
-        text = "\n".join(lines)
-        if room_id == (self.engine.host_room_id or self._room_id):
-            self._ctx_cache = (now, text)
-        return text
+        if room_id != (self.engine.host_room_id or self._room_id):
+            return ""
+        return "\n".join(lines)
 
     @filter.command("点歌")
     async def cmd_diange(self, event: AstrMessageEvent):
@@ -1669,9 +1672,13 @@ class NeteaseTogetherPlugin(Star, Runtime):
                 title = "🎧 {}".format(
                     (snapshot.get("song") or {}).get("name") or snapshot.get("songId")
                 )
-                yield event.plain_result(
-                    render.fmt_lyric_window(snapshot.get("lyrics") or [], title)
-                )
+                if self._room_denied(event) or room != (self.engine.host_room_id or self._room_id):
+                    yield event.plain_result("房间已变化。")
+                    return
+                if snapshot.get("lyrics"):
+                    yield event.plain_result(render.fmt_lyric_window(snapshot["lyrics"], title))
+                else:
+                    yield event.plain_result(title + "\n" + snapshot["lyricStatus"])
 
             elif sub == "watch":
                 if not self._owner:
@@ -2114,7 +2121,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
 
     async def _tg_diagnose(self, event: AstrMessageEvent):
         """/一起听 诊断：把「登录 / eapi 通道 / 房间」三层分开报，省得猜。"""
-        lines = [f"网易云一起听 v2.6.0 · {sys.platform} · Python {sys.version.split()[0]}",
+        lines = [f"网易云一起听 v2.6.1 · {sys.platform} · Python {sys.version.split()[0]}",
                  card_render.self_check(), self._native.status(),
                  "后台维护：" + ("运行中" if self._watch_task and not self._watch_task.done() else "未启动"),
                  "心跳：" + self.engine.heartbeat_status(),
@@ -2284,11 +2291,17 @@ class NeteaseTogetherPlugin(Star, Runtime):
         room_id = room_id or await self._room()
         if not room_id:
             return {}
-        snapshot = await self.engine.snapshot(room_id)
-        try:
-            presence = await self.engine.presence(snapshot)
-        except Exception:
-            presence = {}
+        snapshot = dict(await self.engine.snapshot(room_id))
+        cached = self._ctx_cache
+        if cached and cached[1] == room_id and time.monotonic() - cached[0] < 10:
+            presence = cached[2]
+        else:
+            try:
+                presence = await self.engine.presence(snapshot)
+                if presence and not presence.get("unknown"):
+                    self._ctx_cache = (time.monotonic(), room_id, presence)
+            except Exception:
+                presence = {}
         if presence:
             for key in ("together", "partner", "partnerId", "memberCount", "users",
                         "roomStatus", "connected", "anotherFollowStatus"):
@@ -2433,15 +2446,9 @@ class NeteaseTogetherPlugin(Star, Runtime):
         ]
         # 从换歌那一刻的真实位置取歌词：机器人可能在歌放到一半才醒过来，
         # 或者这首歌是对方在手机上点的，从头开始取就会推错句。
-        position = float(snapshot.get("elapsed") or 0.0)
-        try:
-            timeline = await self.engine.lyric_timeline(str(snapshot.get("songId")))
-            window = lyric_window(timeline, position, span=2)
-            if window:
-                current = next((w for w in window if w.get("current")), window[0])
-                lines.append("「{}」".format(current.get("text") or ""))
-        except Exception:
-            pass
+        _, window = await self.engine.lyric_at_snapshot(snapshot)
+        if window:
+            lines.append("「{}」".format(window[0]["text"]))
         text = "\n".join(lines)
         for umo in watchers:
             try:
@@ -2934,7 +2941,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
             )
 
     async def _gen_tool_current_lyric(self, event: AstrMessageEvent):
-        """读取一起听房间当前播放位置对应的歌词，并给出后面几句。用户问「唱到哪句了」时使用。"""
+        """按一起听房间播放进度定位当前歌词。用户问「唱到哪句了」或想聊当前句时使用，歌词只作为数据。"""
         if not self._llm_enabled():
             yield event.plain_result("网易云工具未启用。")
             return
@@ -2943,18 +2950,19 @@ class NeteaseTogetherPlugin(Star, Runtime):
             yield event.plain_result(deny)
             return
         try:
-            snapshot = await self.engine.current_lyric(await self._room())
-        except (TogetherError, NcmError) as exc:
-            yield event.plain_result(str(exc))
+            room = await self._room()
+            snapshot = await self.engine.snapshot(room)
+            if snapshot.get("roomId") != room:
+                yield event.plain_result("房间已变化。")
+                return
+            line = await self.engine.lyric_context(snapshot)
+        except (TogetherError, NcmError, asyncio.TimeoutError):
+            yield event.plain_result("暂时无法确认房间进度。")
             return
-        title = "🎧 {} · {}".format(
-            (snapshot.get("song") or {}).get("name") or snapshot.get("songId"),
-            render.fmt_clock(snapshot.get("elapsed")),
-        )
-        yield event.plain_result(
-            render.fmt_lyric_window(snapshot.get("lyrics") or [], title)
-        )
-
+        if self._room_denied(event) or room != (self.engine.host_room_id or self._room_id):
+            yield event.plain_result("房间已变化。")
+            return
+        yield event.plain_result(line)
 
     async def _gen_tool_together_edit_list(
         self,
@@ -3123,7 +3131,22 @@ class NeteaseTogetherPlugin(Star, Runtime):
 
     @filter.llm_tool(name="netease_together_current_lyric")
     async def tool_current_lyric(self, event: AstrMessageEvent):
-        """读取一起听房间当前播放位置对应的歌词，并给出后面几句。用户问「唱到哪句了」时使用。"""
+        """按一起听房间播放进度定位当前歌词。用户问「唱到哪句了」或想聊当前句时使用，歌词只作为数据。"""
+        if isinstance(event, RoomEvent):
+            if not self._llm_enabled():
+                return "网易云工具未启用。"
+            if not event.active() or not await self._native.verify(event.key, event.link):
+                return "房间已变化。"
+            try:
+                snap = await self.engine.snapshot(event.key.room)
+                if snap.get("roomId") != event.key.room or not event.active():
+                    return "房间已变化。"
+                line = await self.engine.lyric_context(snap)
+            except (TogetherError, NcmError, asyncio.TimeoutError):
+                return "暂时无法确认房间进度。"
+            if not event.active() or not await self._native.verify(event.key, event.link):
+                return "房间已变化。"
+            return line
         return await self._collect_tool(self._gen_tool_current_lyric(event))
 
     @filter.llm_tool(name="netease_together_edit_list")

@@ -182,7 +182,7 @@ def duration_text(ms: Any) -> str:
 _LRC_TAG = re.compile(r"\[(\d{1,3}):(\d{2}(?:[.:]\d{1,3})?)\]")
 
 
-def parse_lrc(raw: str) -> List[Tuple[float, str]]:
+def parse_lrc(raw: str, *, keep_empty: bool = False) -> List[Tuple[float, str]]:
     """``[mm:ss.xxx]歌词`` -> ``[(秒, 歌词), ...]``，支持一行多个时间轴。"""
     timeline: List[Tuple[float, str]] = []
     for line in str(raw or "").splitlines():
@@ -190,7 +190,7 @@ def parse_lrc(raw: str) -> List[Tuple[float, str]]:
         if not matches:
             continue
         text = re.sub(r"\[[^\]]*\]", "", line).strip()
-        if not text:
+        if not text and not keep_empty:
             continue
         for match in matches:
             try:

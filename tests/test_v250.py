@@ -200,6 +200,7 @@ class TestRoom(unittest.IsolatedAsyncioTestCase):
         p.client.set_cookie("MUSIC_U=offline")
         p.client.account = AsyncMock(return_value=PROFILE)
         p.client.room_im_login = AsyncMock(return_value=LOGIN)
+        p.client.lyric = AsyncMock(return_value={})
         await p._bind(self.ev, "R001")
         await self.c.observe(SONG, HERE)
         self.c.generate = AsyncMock(return_value="我也喜欢这首。")

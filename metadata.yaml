@@ -3,7 +3,7 @@ display_name: 网易云一起听
 short_desc: 在网易云一起听房间和机器人分享音乐，记录共同听歌时光。
 desc: >
   支持 Windows Server 和 Linux 无桌面建房、扫码登录、房间恢复与会话授权。
-  网易云聊天接入 AstrBot 原生消息流程，支持共享 QQ 私聊人设、记忆和工具、后台记录与 AI 主动陪听。
-version: v2.6.0
+  网易云聊天接入 AstrBot 原生消息流程，支持共享 QQ 私聊人设、记忆和工具、后台记录、AI 主动陪听与按播放进度定位歌词。
+version: v2.6.1
 author: YG
 repo: https://github.com/taolicx/astrbot_plugin_netease_together

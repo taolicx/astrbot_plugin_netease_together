@@ -25,7 +25,10 @@ except ImportError:
 
 PLUGIN = "astrbot_plugin_netease_together"
 PLATFORM = "netease_together"
-READ_TOOLS = {"netease_search_music", "netease_get_lyric", "netease_together_now"}
+READ_TOOLS = {
+    "netease_search_music", "netease_get_lyric", "netease_together_now",
+    "netease_together_current_lyric",
+}
 PLAY_TOOLS = {
     "netease_together_control",
     "netease_together_play_song",

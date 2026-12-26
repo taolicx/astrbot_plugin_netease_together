@@ -60,6 +60,7 @@ class TestRelease(unittest.IsolatedAsyncioTestCase):
         self.p._auth_check = time.monotonic() + 500
         self.p.client.set_cookie("MUSIC_U=stub")
         self.e = self.p.engine
+        self.p.client.lyric = AsyncMock(return_value={})
         self.e._uid = "100"
         self.e.snapshot = AsyncMock(return_value=snap())
         self.e.presence = AsyncMock(return_value=HERE)

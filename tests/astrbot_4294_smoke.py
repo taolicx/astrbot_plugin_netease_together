@@ -63,19 +63,22 @@ async def chat(request):
         "当前在网易云" in str(messages),
         flush=True,
     )
-    name = "netease_together_control"
-    tool = "换个曲子听听" in str(messages[-1]) and messages[-1]["role"] != "tool"
+    last = str(messages[-1])
+    lyric = "现在唱到哪句了" in last
+    name = "netease_together_current_lyric" if lyric else "netease_together_control"
+    args = {} if lyric else {"command": "next"}
+    tool = (lyric or "换个曲子听听" in last) and messages[-1]["role"] == "user"
+    if tool:
+        assert name in tools
     msg = {"role": "assistant", "content": "模拟人设回复"}
     if tool:
         msg.update(
             content=None,
             tool_calls=[
                 dict(
-                    id="call_test",
+                    id=f"call_test_{len(calls)}",
                     type="function",
-                    function=dict(
-                        name=name, arguments=json.dumps(dict(command="next"))
-                    ),
+                    function=dict(name=name, arguments=json.dumps(args)),
                 )
             ],
         )
@@ -157,9 +160,19 @@ async def main():
         p.engine._host = dict(roomId=p._room_id, creatorId="100", createdAt=1)
         p.engine.presence = AsyncMock(return_value=room)
         snap = dict(
-            roomId=p._room_id, songId="1", song=dict(name="春天"), playStatus="PLAY"
+            roomId=p._room_id,
+            songId="1",
+            song=dict(name="春天"),
+            playStatus="PLAY",
+            elapsed=12.5,
+            duration=90,
         )
         p.engine.snapshot = AsyncMock(return_value=snap)
+        p.client.lyric = AsyncMock(
+            return_value={
+                "lyric": "[00:01]PREVIOUS_STUB\n[00:12]CURRENT_STUB\n[00:16]FUTURE_STUB"
+            }
+        )
         p.engine.host_step = AsyncMock(return_value=snap)
         n.ready.set()
         key = n.key = n._session(room)
@@ -192,7 +205,11 @@ async def main():
         await ctx.persona_manager.create_persona(
             "qqpersona",
             "PERSONA_TEST_260_我是QQ人设",
-            tools=["netease_together_control", "netease_login_qr"],
+            tools=[
+                "netease_together_control",
+                "netease_together_current_lyric",
+                "netease_login_qr",
+            ],
         )
         await ctx.conversation_manager.new_conversation(
             p._owner,
@@ -207,6 +224,10 @@ async def main():
         await send("我刚才说过海棠")
         await send("切换下一首吧")
         await send("换个曲子听听")
+        await send("现在唱到哪句了")
+        last = calls[-1]["messages"][-1]
+        assert last["role"] == "tool" and "CURRENT_STUB" in str(last)
+        print("QA LYRIC TOOL PASS", flush=True)
         conv = ctx.conversation_manager
         cid = await conv.get_curr_conversation_id(p._owner)
         hs = await conv.get_conversation(p._owner, cid) if cid else None
@@ -250,9 +271,18 @@ async def main():
             and "PERSONA_TEST_260" not in str(calls[0])
         )
         print("QA ARCHIVE", counts, flush=True)
-        assert p.engine.host_step.await_count == 2 and n.sent == 5 and counts == [10]
+        assert p.engine.host_step.await_count == 2 and n.sent == 6 and counts == [12]
         assert hs and "海棠" in str(hs) and "独立对话测试" not in str(hs)
         assert "当前在网易云" in str(calls) and "netease_login_qr" not in str(calls)
+        assert all("CURRENT_STUB" in str(c["messages"]) for c in calls)
+        assert "FUTURE_STUB" not in str(calls) and "PREVIOUS_STUB" not in str(calls)
+        p.client.lyric.assert_awaited_once_with("1")
+        print(
+            "QA CURRENT_LINE",
+            len(calls),
+            "models, one timeline, no previous or future leak",
+            flush=True,
+        )
         print("QA PASS", flush=True)
     finally:
         task.cancel()
