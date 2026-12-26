@@ -80,7 +80,9 @@ class TestRelease(unittest.IsolatedAsyncioTestCase):
         with patch("asyncio.sleep", sleep):
             await self.e._host_loop(3)
         self.assertEqual(self.e.host_beat.await_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [3, 3, 3])
+        self.assertEqual(sleep.await_count, 3)
+        for call in sleep.await_args_list:
+            self.assertAlmostEqual(call.args[0], 3, delta=0.3)
         self.assertEqual(await self.e.idle_action(), "")
         self.e._last_presence_check = 0
         self.e.presence.return_value = {"unknown": True}

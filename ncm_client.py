@@ -55,6 +55,14 @@ class NcmError(Exception):
     """接口调用失败（网络、风控、参数错误）。"""
 
 
+class NcmBusinessError(NcmError):
+    """保留业务码，供调用方区分状态拒绝和传输故障。"""
+
+    def __init__(self, action: str, code: Any):
+        self.code = str(code)
+        super().__init__(f"{action}未获服务端确认（code={self.code}）。")
+
+
 class NcmAuthRequired(NcmError):
     """该操作需要登录 Cookie。"""
 
@@ -73,7 +81,7 @@ def _check_result(data: Dict[str, Any], action: str) -> None:
     if code == "301":
         raise NcmAuthRequired(f"{action}需要重新登录，请私聊发送 /ncm 扫码。")
     if code not in ("0", "200") or data.get("success") is False:
-        raise NcmError(f"{action}未获服务端确认（code={code}）。")
+        raise NcmBusinessError(action, code)
 
 
 def _check_exit(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1389,12 +1397,15 @@ class NcmClient:
         payload = data.get("data")
         active = payload.get("inRoom") if isinstance(payload, dict) else None
         info = payload.get("roomInfo") if isinstance(payload, dict) else None
-        if isinstance(info, dict):
-            for field in ("roomId", "chatRoomId"):
-                if not info.get(field) and payload.get(field):
-                    info = {**info, field: payload[field]}
         if info is None:
             info = {}
+        if isinstance(payload, dict) and isinstance(info, dict):
+            for field in ("roomId", "creatorId", "chatRoomId"):
+                value = payload.get(field)
+                if value and info.get(field) and str(info[field]) != str(value):
+                    raise NcmError("房间身份信息不一致，保留原房间。")
+                if value and not info.get(field):
+                    info = {**info, field: value}
         if (
             not isinstance(active, (bool, int))
             or active not in (0, 1)
@@ -1616,7 +1627,17 @@ class NcmClient:
             "osver": self.osver,
             "deviceType": "iPhone",
         }
-        return await self.eapi("listen/together/heartbeat", payload)
+        reply = await self.eapi("listen/together/heartbeat", payload)
+        # eapi 已检查外层 code。某些回执还会把拒绝放在 data 内。
+        for part in (reply, reply.get("data")):
+            if isinstance(part, dict):
+                if "code" in part:
+                    _check_result(part, "房主心跳")
+                if part.get("result") is False or part.get("success") is False:
+                    raise NcmError("服务端拒绝房主心跳。")
+            elif part is False:
+                raise NcmError("服务端拒绝房主心跳。")
+        return reply
 
     async def host_room_end(self, room_id: str) -> Dict[str, Any]:
         self._require_login("结束一起听房间")

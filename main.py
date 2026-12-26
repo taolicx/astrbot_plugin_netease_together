@@ -1382,7 +1382,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
                     return
                 if self.engine.host_lost:
                     yield event.plain_result(
-                        "心跳连续失败，正在检查房间状态。\n"
+                        "心跳未获确认，正在复核房间状态。\n"
                         "可稍后重试，或私聊发送「/一起听 诊断」。"
                     )
                     return
@@ -2015,6 +2015,8 @@ class NeteaseTogetherPlugin(Star, Runtime):
     async def _persist_host(self) -> None:
         self._ctx_cache = None
         state = self.engine.host_state()
+        if self.engine.host_lost:
+            state = self.engine._lost_room
         try:
             await self._kv_set("host_room", state or {})
         except Exception:
@@ -2022,10 +2024,10 @@ class NeteaseTogetherPlugin(Star, Runtime):
 
     async def _tg_diagnose(self, event: AstrMessageEvent):
         """/一起听 诊断：把「登录 / eapi 通道 / 房间」三层分开报，省得猜。"""
-        lines = [f"网易云一起听 v2.5.0 · {sys.platform} · Python {sys.version.split()[0]}",
+        lines = [f"网易云一起听 v2.5.1 · {sys.platform} · Python {sys.version.split()[0]}",
                  card_render.self_check(), self._native.status(),
                  "后台维护：" + ("运行中" if self._watch_task and not self._watch_task.done() else "未启动"),
-                 "心跳：" + ("运行中" if self.engine._host_task and not self.engine._host_task.done() else "未启动"),
+                 "心跳：" + self.engine.heartbeat_status(),
                  "会话：" + ("已绑定" if self._owner else "未绑定")]
         try:
             account = await self.client.account()

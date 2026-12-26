@@ -36,6 +36,8 @@ def private(event):
 class Runtime:
     def _setup_runtime(self):
         self._room_lock = asyncio.Lock()
+        self._recovery_event = asyncio.Event()
+        self._recreate_after = 0.0
         self._auth_lock = asyncio.Lock()
         self._qr_task = None
         self._watch_task = None
@@ -71,6 +73,8 @@ class Runtime:
             room_max_age=float(self._c("room_max_age", 1680) or 0),
             auto_advance=bool(self._c("host_auto_advance", False)),
         )
+        engine.room_lock = self._room_lock
+        engine.recovery_event = self._recovery_event
         engine.join_sync_progress = bool(self._c("join_sync_progress", True))
         return engine
 
@@ -379,6 +383,8 @@ class Runtime:
     async def _recover(self):
         engine = self.engine
         saved = getattr(engine, "_lost_room", {})
+        if not engine.host_lost or saved.get("roomId") != self._room_id:
+            return
         if not saved.get("creatorId"):
             raise NcmError("缺少已保存房间的房主信息，请在管理员私聊中确认房间。")
         if str(saved["creatorId"]) != await engine.my_uid():
@@ -386,7 +392,7 @@ class Runtime:
             await self._forget_room()
             return
         current = await engine.current_room()
-        if current["inRoom"]:
+        if current.get("inRoom") is True:
             if not current.get("roomId") or str(current.get("creatorId") or "") in ("", "0", "-1"):
                 raise NcmError("房间身份信息不全，保留绑定，稍后重新核实。")
             if (
@@ -408,7 +414,14 @@ class Runtime:
             engine._host["createdAt"] = saved.get("createdAt") or time.time()
             self._room_id = current["roomId"]
             await self._persist_host()
-        elif self._c("auto_recreate_room", True) and self._owner:
+        elif current.get("inRoom") is not False or current.get("roomId"):
+            raise NcmError("房间状态不明确，暂不重建。")
+        elif (not saved.get("displaced") and self._owner
+              and self._c("auto_recreate_room", True)):
+            if time.monotonic() < self._recreate_after:
+                return
+            # 短时间连续失效时避免循环建房和重复发邀请。每次重试仍先复核账号。
+            self._recreate_after = time.monotonic() + 60
             await self._new_link(await engine.host_create())
         else:
             await self._forget_room()
@@ -523,6 +536,7 @@ class Runtime:
     async def _watch_loop(self):
         while True:
             delay = self.tick_seconds()
+            self._recovery_event.clear()
             try:
                 self._clean_media()
                 async with self._room_lock:
@@ -536,4 +550,10 @@ class Runtime:
                 logger.warning(
                     "[netease] 房间维护失败，%ss 后重试：%s", delay, type(exc).__name__
                 )
-            await asyncio.sleep(delay)
+            # 房主丢失时打断常规轮询或长退避，仍由唯一维护任务在房间锁内复核。
+            if self.engine.host_lost:
+                delay = min(delay, 12)
+            try:
+                await asyncio.wait_for(self._recovery_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass

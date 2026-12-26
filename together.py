@@ -83,9 +83,6 @@ class TogetherEngine:
         self.last_activity = time.time()
         self.idle_grace = 900.0
         self._idle_closed = False
-        # 每隔多久跟服务端对一次账（对方切歌只有服务端知道）
-        self.status_sync_interval = 15.0
-        self._last_status_sync = 0.0
         self._last_presence: Dict[str, Any] = {}
         self._joined_chat = ("", "")
         self._nicks: Dict[str, str] = {}  # uid -> 昵称，presence 见过就记住
@@ -108,6 +105,11 @@ class TogetherEngine:
         self._host: Optional[Dict[str, Any]] = None
         self._host_dead = False
         self._host_task: Optional[asyncio.Task] = None
+        self.recovery_event = asyncio.Event()
+        self.room_lock = asyncio.Lock()
+        self._beat_failures = 0
+        self._beat_reason = ""
+        self._last_beat = 0.0
         self._last_presence_check = 0.0
         self._queue_lock = asyncio.Lock()
 
@@ -1077,7 +1079,7 @@ class TogetherEngine:
 
     async def idle_action(self) -> str:
         """只对确认空闲的房间操作。成员接口失败时保持心跳。"""
-        if not self._host or not self.room_max_age:
+        if not self._host or not self.room_max_age or self._beat_failures:
             return ""
         now = time.time()
         if now - self._host["createdAt"] < self.room_max_age:
@@ -1086,6 +1088,8 @@ class TogetherEngine:
             return ""
         self._last_presence_check = now
         info = await self.presence()
+        if self._beat_failures or not self._host:
+            return ""
         if info.get("unknown") or info.get("partner") or not info.get("users"):
             return ""
         if len(info["users"]) != 1 or info["users"][0]["userId"] != self._host["creatorId"]:
@@ -1137,7 +1141,7 @@ class TogetherEngine:
 
     @property
     def host_lost(self) -> bool:
-        """房间曾经建起来过、但心跳已经救不回来了（服务端判失效 / 被顶掉）。"""
+        """保存过自建房间，等待后台复核并恢复或解除绑定。"""
         return bool(self._host_dead) and not self._host
 
     @property
@@ -1535,7 +1539,6 @@ class TogetherEngine:
             snap = await self.snapshot(self.host_room_id)
         except Exception:
             return {}
-        self._last_status_sync = time.time()
         return snap
 
     async def host_maybe_advance(self) -> bool:
@@ -1572,52 +1575,49 @@ class TogetherEngine:
         return bool(ts) and (time.time() - ts) < window
 
     async def host_beat(self) -> Dict[str, Any]:
-        if not self._host:
+        host = self._host
+        if not host:
             raise TogetherError("当前没有自建房间。")
-        # 每 15 秒跟服务端对一次账：对方暂停/切歌/拖进度，这里才反映得出来
-        snap = {}
-        if time.time() - self._last_status_sync >= self.status_sync_interval:
-            snap = await self.host_sync_status()
-        # 对方的手机在放歌时，绝不能用本地时钟自己切歌——那样会把人家的进度顶掉
-        if not self.partner_active():
-            if await self.host_maybe_advance():
-                snap = {}
-
-        song = self._host.get("songId") or 0
-        status = str(self._host.get("status") or "PLAY")
-        elapsed = self.host_elapsed_ms()
-
-        # ---- 心跳只做回声 ----
-        # 机器人放不出声音，它的 songId/进度全是本地推算出来的幻想。
-        # 以前每 3 秒把这份幻想当心跳推上去，直接盖掉了主人手机上报的真歌，
-        # 于是出现「bot 说在放 ♡⁺，主人耳朵里是另一首」。
-        # 现在：每次心跳前先读服务端真实状态，原样报回去。
+        room = self.host_room_id
+        # 每轮至多读取一次回声。慢快照不能耗尽保活时间。
         try:
-            snap = snap or await self.snapshot(self.host_room_id)
-            real = str(snap.get("songId") or "")
-            if real:
-                song = real
-                status = str(snap.get("playStatus") or status or "PLAY")
-                elapsed = int(max(0.0, float(snap.get("elapsed") or 0.0)) * 1000)
-                self._host["songId"] = real
-                self._host["status"] = status
-                dur = int(float(snap.get("duration") or 0) * 1000)
-                if dur:
-                    self._host["durationMs"] = dur
-        except Exception as exc:
-            if self.logger is not None:
-                self.logger.debug("[netease] 心跳回声取状态失败，按本地继续: %s", exc)
+            snap = await asyncio.wait_for(
+                self.host_sync_status(), timeout=min(2.0, self.heartbeat_interval * 0.6)
+            )
+        except asyncio.TimeoutError:
+            snap = {}
+        if self._host is not host or self.host_room_id != room:
+            raise TogetherError("房间已变更，跳过旧心跳。")
+        song = host.get("songId") or 0
+        status = str(host.get("status") or "PLAY")
+        elapsed = self.host_elapsed_ms()
+        if snap.get("songId"):
+            song = str(snap["songId"])
+            status = str(snap.get("playStatus") or status)
+            elapsed = int(max(0.0, float(snap.get("elapsed") or 0.0)) * 1000)
+            host["songId"], host["status"] = song, status
+            duration = int(float(snap.get("duration") or 0) * 1000)
+            if duration:
+                host["durationMs"] = duration
+        return await self.client.host_heartbeat(room, song, status, elapsed)
 
-        return await self.client.host_heartbeat(
-            self.host_room_id,
-            song,
-            status,
-            elapsed,
-        )
+    def heartbeat_status(self) -> str:
+        if self.host_lost:
+            return "正在复核房间" + (f"（{self._beat_reason}）" if self._beat_reason else "")
+        if not self._host_task or self._host_task.done():
+            return "未启动"
+        last = (f"上次确认距今 {int(time.monotonic() - self._last_beat)} 秒"
+                if self._last_beat else "等待首次确认")
+        if self._beat_failures:
+            return f"重试中，连续 {self._beat_failures} 次未确认，{self._beat_reason}，{last}"
+        return "运行中，" + last
 
     def start_host_loop(self, interval: float = 0) -> None:
         if self._host_task and not self._host_task.done():
             return
+        self._beat_failures = 0
+        self._beat_reason = ""
+        self._last_beat = 0.0
         interval = float(interval or self.heartbeat_interval)
         try:
             loop = asyncio.get_event_loop()
@@ -1635,59 +1635,98 @@ class TogetherEngine:
             except (asyncio.CancelledError, Exception):  # noqa: B014 - 取消即可
                 pass
 
-    async def host_alive(self) -> bool:
-        """房间还活着吗。查询本身失败时不下结论（网络抖动不等于房间没了）。"""
-        if not self._host:
-            return False
+    async def _probe_host(self, host: Dict[str, Any]) -> str:
+        """只信明确的账号状态。接口异常、房主缺失和数据矛盾均不能证明已离房。"""
         try:
-            data = await self.client.eapi("listen/together/status/get", {})
+            current = await asyncio.wait_for(self.current_room(), timeout=4.0)
         except Exception:
-            return True
-        body = (data or {}).get("data") or {}
-        if not isinstance(body, dict):
-            return True
-        if "inRoom" not in body:
-            return True
-        if not body.get("inRoom"):
+            return "unknown"
+        room = current.get("roomId")
+        if current.get("inRoom") is False and not room:
+            return "ended"
+        if current.get("inRoom") is not True or not room:
+            return "unknown"
+        if str(room) != str(host.get("roomId")):
+            return "moved"
+        creator = str(current.get("creatorId") or "")
+        if creator in ("", "0", "-1"):
+            return "unknown"
+        return "same" if creator == str(host.get("creatorId")) else "moved"
+
+    async def host_alive(self) -> bool:
+        host = self._host
+        if not host:
             return False
-        room = body.get("roomInfo") or {}
-        live_id = str(room.get("roomId") or "")
-        return (not live_id) or live_id == str(self.host_room_id)
+        state = await self._probe_host(host)
+        return self._host is host and state not in ("ended", "moved")
+
+    async def _check_heartbeat_failure(self, host, exc: Exception) -> bool:
+        """返回 True 时，原保活任务必须退出。复核与换房、主动离房串行。"""
+        if self._host is not host:
+            return True
+        self._beat_failures += 1
+        count = self._beat_failures
+        rejected = isinstance(exc, nc.NcmBusinessError) and exc.code == "488"
+        reason = "服务端返回 488" if rejected else type(exc).__name__
+        state = "pending"
+        if rejected or count >= 3:
+            state = await self._probe_host(host)
+            if self._host is not host:
+                return True
+        self._beat_reason = reason + {
+            "pending": "", "same": "，仍在原房", "unknown": "，房间状态待确认",
+            "ended": "，账号已离房", "moved": "，账号或房主已变更",
+        }[state]
+        if state in ("ended", "moved"):
+            async with self.room_lock:
+                if self._host is not host:
+                    return True
+                self._lost_room = self.host_state()
+                if state == "moved":
+                    self._lost_room["displaced"] = True
+                self._host = None
+                self._host_dead = True
+                self.recovery_event.set()
+            if self.logger:
+                self.logger.warning("[netease] %s，已唤醒后台复核。", self._beat_reason)
+            return True
+        if self.logger and (count in (1, 3) or count % 20 == 0):
+            self.logger.warning("[netease] 心跳未确认 %s 次，%s，保留绑定重试。",
+                                count, self._beat_reason)
+        return False
 
     async def _host_loop(self, interval: float) -> None:
-        # 心跳间隔 3 秒：lt-cli 里 heartBeatDuration 默认就是 3，
-        # 太长房间会被判失活，太短纯属浪费。
-        fails = 0
+        period = max(2.0, float(interval))
+        host = self._host
         try:
-            while self._host:
+            while host and self._host is host:
+                started = time.monotonic()
                 try:
-                    await self.host_beat()
-                    fails = 0
-                except asyncio.CancelledError:
-                    raise
+                    await asyncio.wait_for(self.host_beat(), timeout=8.0)
                 except Exception as exc:
-                    fails += 1
-                    if self.logger is not None:
-                        try:
-                            self.logger.warning("[netease] 一起听心跳失败: %s", exc)
-                        except Exception:
-                            pass
-                    # 有界退避，断网时不持续重试。
-                    if fails >= 5:
-                        if self.logger is not None:
-                            try:
-                                self.logger.warning(
-                                    "[netease] 一起听房间 {} 连续 5 次心跳失败，停止维持".format(
-                                        self.host_room_id
-                                    )
-                                )
-                            except Exception:
-                                pass
-                        self._lost_room = self.host_state()
-                        self._host = None
-                        self._host_dead = True
+                    if await self._check_heartbeat_failure(host, exc):
                         break
-                await asyncio.sleep(max(2.0, float(interval)) * min(4, 2 ** fails))
+                else:
+                    if self._host is not host:
+                        break
+                    if self.logger and self._beat_failures:
+                        self.logger.info("[netease] 原房间心跳已恢复。")
+                    self._last_beat = time.monotonic()
+                    self._beat_failures = 0
+                    self._beat_reason = ""
+                    # 进度推进失败不等于本次心跳失败。
+                    if self.auto_advance and not self.partner_active():
+                        try:
+                            await asyncio.wait_for(self.host_maybe_advance(), timeout=period)
+                        except Exception as exc:
+                            if self.logger:
+                                self.logger.debug("[netease] 跳过本轮自动切歌：%s", type(exc).__name__)
+                # 按起始时间调度，避免把网络耗时叠加到每轮间隔。持续失败时有界退避。
+                delay = period
+                if self._beat_failures >= 3:
+                    delay = min(12.0, period * (2 if self._beat_failures < 6 else 4))
+                spent = time.monotonic() - started
+                await asyncio.sleep(max(0.5, delay - spent))
         except asyncio.CancelledError:
             pass
 

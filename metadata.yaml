@@ -4,6 +4,6 @@ short_desc: 在网易云一起听房间和机器人分享音乐，记录共同�
 desc: >
   支持 Windows Server 和 Linux 无桌面建房、扫码登录、房间恢复与会话授权。
   支持网易云原生房间聊天、AI 主动陪听、选歌、共同记忆、日报周报及可选私密歌单同步。
-version: v2.5.0
+version: v2.5.1
 author: YG
 repo: https://github.com/taolicx/astrbot_plugin_netease_together
