@@ -111,6 +111,7 @@ class TestRelease(unittest.IsolatedAsyncioTestCase):
         self.e.client.host_room_create.assert_not_awaited()
 
     async def test_no_duplicate_creation(self):
+        self.e.current_room = AsyncMock(return_value={"inRoom": True, "roomId":"R002", "creatorId":"100"})
         self.e.client.host_room_create = AsyncMock(
             return_value={"room_id": "R002", "creator_id": "100"}
         )
@@ -483,11 +484,17 @@ class TestRelease(unittest.IsolatedAsyncioTestCase):
 
     async def test_model_reuses_room_if_snapshot_fails(self):
         self.host()
+        self.e.current_room = AsyncMock(return_value={"inRoom": True, "roomId":"R001", "creatorId":"100"})
         self.e.snapshot.side_effect = NcmError("offline")
         self.p._send_card = AsyncMock(return_value=False)
+        self.ev.send = AsyncMock()
         result = await self.p.tool_together_create(self.ev)
-        self.assertIn("https:", result)
-        self.assertIn("R001", result)
+        self.ev.send.assert_awaited_once()
+        delivered = self.ev.send.await_args.args[0].chain[0].text
+        self.assertEqual(delivered, self.e.host_links()["official"])
+        self.assertIn("R001", delivered)
+        self.assertNotIn("https:", result)
+        self.p._send_card.assert_not_called()
 
     async def test_shared_playlist_auto_sync(self):
         self.cfg["auto_playlist"] = True

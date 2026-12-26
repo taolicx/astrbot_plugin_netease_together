@@ -114,6 +114,8 @@ class TogetherEngine:
         self._beat_failures = 0
         self._beat_reason = ""
         self._last_beat = 0.0
+        self._beat_count = self._beat_session = 0
+        self._listener_seen = False
         self._last_presence_check = 0.0
         self._queue_lock = asyncio.Lock()
 
@@ -151,21 +153,44 @@ class TogetherEngine:
             raise TogetherError("邀请人 ID 必须是纯数字（对方的网易云账号 ID）。")
         if self.is_host:
             raise TogetherError("请先退出自建房间。")
-        data = await self.client.together_accept(room_id, inviter_id)
-        payload = data.get("data") or data
+        # 能读到歌单不等于自己是成员。重复邀请不重复接受，也不抢占其他房间。
+        current = await self.current_room()
+        already = current.get("inRoom") is True and current.get("roomId") == room_id
+        data = {}
+        if not already:
+            if current.get("inRoom") is True:
+                raise TogetherError("账号已在其他房间。请先退出原房间，再重发邀请。")
+            if current.get("inRoom") is not False or current.get("roomId"):
+                raise TogetherError("暂时无法确认账号当前房间，没有提交加入请求。")
+            data = await self.client.together_accept(room_id, inviter_id)
+            # 手机端状态可能稍后才同步。只重查状态，不重发接受邀请的操作。
+            for delay in (0, 0.4, 0.9):
+                if delay:
+                    await asyncio.sleep(delay)
+                current = await self.current_room()
+                if current.get("inRoom") is True or current.get("roomId"):
+                    break
+            if current.get("inRoom") is not True or current.get("roomId") != room_id:
+                raise TogetherError("已提交邀请，但网易云未确认账号在目标房间。请检查手机房间是否仍有效。")
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
         joined = payload.get("roomInfo") or {}
-        self._joined_chat = (str(joined.get("roomId") or room_id),
-                             str(joined.get("chatRoomId") or payload.get("chatRoomId") or ""))
+        if not isinstance(joined, dict) or any(
+            ref.get("roomId") and str(ref["roomId"]) != room_id for ref in (payload, joined)
+        ):
+            raise TogetherError("邀请回执的房间与目标不一致，请查询「/一起听 状态」。")
+        chat = (current.get("roomInfo") or {}).get("chatRoomId") or joined.get("chatRoomId") or payload.get("chatRoomId")
+        if not chat and already and self._joined_chat[0] == room_id:
+            chat = self._joined_chat[1]
+        self._joined_chat = (room_id, str(chat or ""))
         self._host_dead = self._idle_closed = False
-        # 接受后立刻读一次快照，确认真的进房了
-        snapshot = await self.snapshot(room_id)
-        if not snapshot.get("songId") and not snapshot.get("ids"):
-            current = await self.current_room()
-            if current["roomId"] != room_id:
-                raise TogetherError("尚未确认进入房间，请检查邀请是否有效。")
+        try:
+            snapshot = await self.snapshot(room_id)
+        except (nc.NcmError, TogetherError, asyncio.TimeoutError, OSError):
+            # 账号状态已确认，暂时不能读取歌单仍应保留绑定。
+            snapshot = {}
         # 进房瞬间对方往往已经播了一半，而手机端从 0:00 开始放——差一句歌词。
         # 报一条 GOTO 把进度对齐到房间当前位置。
-        if self.join_sync_progress:
+        if self.join_sync_progress and not already:
             song_id = str(snapshot.get("songId") or "")
             elapsed = float(snapshot.get("elapsed") or 0)
             if song_id and elapsed > 5 and snapshot.get("playStatus") == "PLAY":
@@ -188,7 +213,7 @@ class TogetherEngine:
                             self.logger.debug("[netease] 进房对齐进度失败: %s", exc)
                         except Exception:
                             pass
-        return {"roomId": room_id, "snapshot": snapshot, "raw": data}
+        return {"roomId": room_id, "snapshot": snapshot, "raw": data, "already": already}
 
     # -- 房间快照 ---------------------------------------------------------- #
     async def snapshot(self, room_id: str) -> Dict[str, Any]:
@@ -592,6 +617,7 @@ class TogetherEngine:
         info["memberCount"] = len(users) or (1 if snapshot else 0)
         info["roomStatus"] = str((room or {}).get("status") or "")
         self._last_presence = info
+        self._record_listeners(info)
         if partner:
             info["together"] = True
             info["partner"] = partner
@@ -1189,14 +1215,21 @@ class TogetherEngine:
         return True
 
     def host_links(self) -> Dict[str, str]:
-        st = self._host or {}
+        return self.room_links(self._host or {})
+
+    @staticmethod
+    def room_links(st: Dict[str, Any]) -> Dict[str, str]:
+        """HTTP 和桌面客户端使用相同的网易云官方邀请地址。"""
         room_id = str(st.get("roomId") or "")
         creator = str(st.get("creatorId") or "")
         ids = list(st.get("songIds") or [])
-        song = str(st.get("songId") or (ids[0] if ids else "0") or "0")
+        # 手机复制的双人房短链展开为 share/index.html。无歌曲时保留空参数。
+        song = str(st.get("songId") or (ids[0] if ids else "") or "")
+        if not song.isascii() or not song.isdigit() or not song.strip("0"):
+            song = ""
         return {
             "official": (
-                "https://st.music.163.com/listen-together/share/"
+                "https://st.music.163.com/listen-together/share/index.html"
                 "?songId={}&roomId={}&inviterId={}".format(song, room_id, creator)
             ),
             "share": (
@@ -1207,6 +1240,7 @@ class TogetherEngine:
 
     async def host_create(self) -> Dict[str, Any]:
         if self.is_host:
+            await self.verify_host_invite()
             return {"roomId": self.host_room_id, "creatorId": self._host["creatorId"],
                     "alreadyInRoom": True, "links": self.host_links(),
                     "songIds": list(self._host.get("songIds", []))}
@@ -1231,9 +1265,12 @@ class TogetherEngine:
             "createdAt": time.time(),
         }
         self._clock.pop(room_id, None)
+        self._last_presence = {}
         self._host_dead = False
         try:
-            snapshot = await self.host_refresh_playlist()
+            snapshot = await asyncio.wait_for(
+                self.host_refresh_playlist(), timeout=min(2.0, self.heartbeat_interval * 0.6)
+            )
         except Exception:  # 空房间读快照可能报错，不影响建房本身
             snapshot = {"ids": [], "songId": ""}
         self.start_host_loop()
@@ -1246,37 +1283,74 @@ class TogetherEngine:
             "links": self.host_links(),
         }
 
-    async def host_attach(self, room_id: str, creator_id: str = "") -> Dict[str, Any]:
-        """接管一个已经存在的自建房间（例如进程重启后）。"""
+    async def host_attach(self, room_id: str, creator_id: str = "", *, room_info=None) -> Dict[str, Any]:
+        """调用方已在房间锁内核验账号状态。恢复心跳不依赖可改写的歌单。"""
+        room_id, creator_id = str(room_id or ""), str(creator_id or "")
+        if not room_id or creator_id in ("", "0", "-1") or creator_id != await self.my_uid():
+            raise TogetherError("未确认当前账号为房主，保留原绑定。")
+        info = room_info or {}
+        if (not isinstance(info, dict)
+                or str(info.get("roomId") or room_id) != room_id
+                or str(info.get("creatorId") or creator_id) != creator_id):
+            raise TogetherError("房间信息不一致，保留原绑定。")
+
+        same = (self.host_room_id == room_id
+                and str((self._host or {}).get("creatorId")) == creator_id)
+        if not same:
+            saved = getattr(self, "_lost_room", {}) if self.host_lost else {}
+            if saved.get("roomId") != room_id or str(saved.get("creatorId")) != creator_id:
+                saved = {}
+            replacement = {
+                "roomId": room_id,
+                "creatorId": creator_id,
+                "chatRoomId": str(info.get("chatRoomId") or saved.get("chatRoomId") or ""),
+                "songIds": [],
+                "version": 0,
+                "songId": "",
+                "status": "PLAY",
+                "durationMs": 0,
+                "createdAt": saved.get("createdAt") or time.time(),
+            }
+            await self.stop_host_loop()
+            self._host = replacement
+            self._last_presence = {}
+            self._clock.pop(room_id, None)
+        elif info.get("chatRoomId"):
+            self._host["chatRoomId"] = str(info["chatRoomId"])
         self._host_dead = self._idle_closed = False
         self.touch()
-        self._host = {
-            "roomId": str(room_id),
-            "creatorId": str(creator_id or "") or await self.my_uid(),
-            "chatRoomId": "",
-            "songIds": [],
-            "version": 0,
-            "songId": "",
-            "status": "PLAY",
-            "durationMs": 0,
-            "createdAt": time.time(),
-        }
-        self._clock.pop(str(room_id), None)
-        try:
-            snapshot = await self.host_refresh_playlist()
-        except BaseException:
-            self._host = None
-            raise
+        # 同房接管只变更聊天会话，已有保活任务继续运行。
         self.start_host_loop()
-        return {"roomId": str(room_id), "links": self.host_links(), "snapshot": snapshot}
+        return {"roomId": room_id, "links": self.host_links()}
+
+    def _note_queue(self, host, snapshot):
+        """观测队列状态，不把缺字段的快照视为空歌单或作为写入依据。"""
+        ready = snapshot.get("queueComplete") is not False and isinstance(snapshot.get("ids"), list)
+        previous = host.get("queueReady")
+        host["queueReady"] = ready
+        if ready:
+            host["songIds"] = list(snapshot["ids"])
+        if self.logger and previous != ready:
+            if not ready:
+                self.logger.info("[netease] 房主歌单暂未读全，继续心跳，暂停改写队列。")
+            elif previous is False:
+                self.logger.info("[netease] 房主歌单已完整同步。")
+
+    def queue_status(self):
+        if not self.is_host:
+            return "未托管"
+        ready = self._host.get("queueReady")
+        if ready is None:
+            return "等待首次同步"
+        return "已同步" if ready else "暂未读全，保留原队列，继续心跳"
 
     async def host_refresh_playlist(self) -> Dict[str, Any]:
         host = self._host
         snapshot = await self.snapshot(self.host_room_id)
         if host is None or self._host is not host:
             raise TogetherError("房间已变化，取消本次操作。")
-        ids = _verified_ids(snapshot)
-        self._host["songIds"] = ids
+        self._note_queue(host, snapshot)
+        _verified_ids(snapshot)
         versions = snapshot.get("versions") or []
         if versions:
             self._host["version"] = int(versions[0].get("version") or 0)
@@ -1583,6 +1657,7 @@ class TogetherEngine:
         if not host:
             raise TogetherError("当前没有自建房间。")
         room = self.host_room_id
+        runner = self._host_task
         # 每轮至多读取一次回声。慢快照不能耗尽保活时间。
         try:
             snap = await asyncio.wait_for(
@@ -1590,8 +1665,9 @@ class TogetherEngine:
             )
         except asyncio.TimeoutError:
             snap = {}
-        if self._host is not host or self.host_room_id != room:
+        if self._host is not host or self.host_room_id != room or self._host_task is not runner:
             raise TogetherError("房间已变更，跳过旧心跳。")
+        self._note_queue(host, snap)
         song = host.get("songId") or 0
         status = str(host.get("status") or "PLAY")
         elapsed = self.host_elapsed_ms()
@@ -1622,6 +1698,12 @@ class TogetherEngine:
         self._beat_failures = 0
         self._beat_reason = ""
         self._last_beat = 0.0
+        self._beat_count = 0
+        self._beat_session += 1
+        self._listener_seen = False
+        if self._host:
+            for field in ("_lastListener", "_observationTime", "_lastTransition"):
+                self._host.pop(field, None)
         interval = float(interval or self.heartbeat_interval)
         try:
             loop = asyncio.get_event_loop()
@@ -1657,12 +1739,82 @@ class TogetherEngine:
             return "unknown"
         return "same" if creator == str(host.get("creatorId")) else "moved"
 
+    async def verify_host_invite(self):
+        """只在重新使用邀请时核对房间归属，不靠缓存断言链接有效，也不自动退房。"""
+        host = self._host
+        if not host:
+            raise TogetherError("没有可分享的自建房间，请先发「/一起听 诊断」。")
+        state = await self._probe_host(host)
+        if self._host is not host:
+            raise TogetherError("核对时房间已变化，没有发送旧链接。请重新获取邀请。")
+        if state != "same":
+            if self.logger:
+                self.logger.warning("[netease] 未复用旧邀请，房主复核=%s，%s", state, self._beat_summary(host))
+            if state == "ended":
+                raise TogetherError("网易云显示机器人已离房，旧邀请已停发。请在管理员私聊发「/一起听 接管」复核，再按提示建房。")
+            if state == "moved":
+                raise TogetherError("账号已换房或房主已变更，旧邀请已停发。请在管理员私聊发「/一起听 诊断」。")
+            raise TogetherError("暂时无法核实当前房间，未发送缓存链接。已保留绑定，请稍后重试。")
+        if self.logger:
+            self.logger.info("[netease] 邀请复核通过，仍在原房，%s", self._beat_summary(host))
+
+    def _record_listeners(self, info):
+        # 只采纳明确属于本房的成员列表。缺字段或接口超时不能判定已经离开。
+        host = self._host
+        if not host or self.host_room_id != str(info.get("roomId") or ""):
+            return
+        me = str(host.get("creatorId") or "")
+        users = info.get("users") or []
+        ids = {str(user.get("userId") or "") for user in users}
+        if not ids or ids & {"0", "-1", ""} or len(ids) != len(users):
+            return
+        peers = ids - {me}
+        if len(peers) > 1 or me in ("", "0", "-1"):
+            return
+        peer = next(iter(peers), "")
+        prev = host.get("_lastListener")
+        host["_observationTime"] = time.monotonic()
+        host["_lastListener"] = peer
+        if not peer and not prev:
+            return
+        if peer == prev:
+            return
+        if peer:
+            self._listener_seen = True
+            change = "听友已更换" if prev else "检测到听友加入"
+        else:
+            change = "检测到听友离开"
+        host["_lastTransition"] = (time.monotonic(), change)
+        if self.logger:
+            self.logger.info("[netease] %s，%s", change, self._beat_summary(host))
+
+    def listener_summary(self):
+        host = self._host or {}
+        ts = host.get("_observationTime")
+        if ts is None:
+            return "本轮未获得有效成员列表"
+        now = time.monotonic()
+        label = "检测到听友" if host.get("_lastListener") else "只检测到房主"
+        text = f"{max(0, int(now - ts))} 秒前{label}"
+        change = host.get("_lastTransition")
+        if change:
+            text += f"。最近变化：{max(0, int(now - change[0]))} 秒前{change[1]}"
+        return text
+
     async def host_alive(self) -> bool:
         host = self._host
         if not host:
             return False
         state = await self._probe_host(host)
         return self._host is host and state not in ("ended", "moved")
+
+    def _beat_summary(self, host):
+        # 只记录本进程的保活轮次、时长和状态。房间号、账号和聊天内容不进入诊断。
+        age = max(0, int(time.time() - float(host.get("createdAt") or time.time())))
+        gap = f"{max(0, time.monotonic() - self._last_beat):.1f}秒" if self._last_beat else "无"
+        has_song = str(host.get("songId") or "0") not in {"0", "-1"}
+        return (f"保活轮次={self._beat_session} 房龄={age}秒 确认次数={self._beat_count} "
+                f"距上次确认={gap} 有歌={has_song} 曾检测到听友={self._listener_seen}")
 
     async def _check_heartbeat_failure(self, host, exc: Exception) -> bool:
         """返回 True 时，原保活任务必须退出。复核与换房、主动离房串行。"""
@@ -1671,11 +1823,14 @@ class TogetherEngine:
         self._beat_failures += 1
         count = self._beat_failures
         rejected = isinstance(exc, nc.NcmBusinessError) and exc.code == "488"
+        if rejected:
+            host["_rejectCount"] = host.get("_rejectCount", 0) + 1
         reason = "服务端返回 488" if rejected else type(exc).__name__
         state = "pending"
         if rejected or count >= 3:
+            runner = self._host_task
             state = await self._probe_host(host)
-            if self._host is not host:
+            if self._host is not host or self._host_task is not runner:
                 return True
         self._beat_reason = reason + {
             "pending": "", "same": "，仍在原房", "unknown": "，房间状态待确认",
@@ -1692,30 +1847,37 @@ class TogetherEngine:
                 self._host_dead = True
                 self.recovery_event.set()
             if self.logger:
-                self.logger.warning("[netease] %s，已唤醒后台复核。", self._beat_reason)
+                self.logger.warning("[netease] %s，已唤醒后台复核。%s", self._beat_reason, self._beat_summary(host))
             return True
         if self.logger and (count in (1, 3) or count % 20 == 0):
-            self.logger.warning("[netease] 心跳未确认 %s 次，%s，保留绑定重试。",
-                                count, self._beat_reason)
+            self.logger.warning("[netease] 心跳未确认 %s 次，%s，保留绑定重试。%s",
+                                count, self._beat_reason, self._beat_summary(host))
         return False
 
     async def _host_loop(self, interval: float) -> None:
         period = max(2.0, float(interval))
         host = self._host
+        # 在旧版 asyncio 中，wait_for 的结果与取消同时到达可能吞掉取消。
+        # stop_host_loop 先撤销任务引用，旧协程就算拿到了结果也必须退出。
+        runner = self._host_task
         try:
-            while host and self._host is host:
+            while host and self._host is host and self._host_task is runner:
                 started = time.monotonic()
                 try:
                     await asyncio.wait_for(self.host_beat(), timeout=8.0)
                 except Exception as exc:
-                    if await self._check_heartbeat_failure(host, exc):
+                    if self._host_task is not runner or await self._check_heartbeat_failure(host, exc):
                         break
                 else:
-                    if self._host is not host:
+                    if self._host is not host or self._host_task is not runner:
                         break
                     if self.logger and self._beat_failures:
                         self.logger.info("[netease] 原房间心跳已恢复。")
                     self._last_beat = time.monotonic()
+                    self._beat_count += 1
+                    host["_ackCount"] = host.get("_ackCount", 0) + 1
+                    if self.logger and self._beat_count == 1:
+                        self.logger.info("[netease] 首次心跳已确认，%s", self._beat_summary(host))
                     self._beat_failures = 0
                     self._beat_reason = ""
                     # 进度推进失败不等于本次心跳失败。
@@ -1725,6 +1887,8 @@ class TogetherEngine:
                         except Exception as exc:
                             if self.logger:
                                 self.logger.debug("[netease] 跳过本轮自动切歌：%s", type(exc).__name__)
+                if self._host_task is not runner:
+                    break
                 # 按起始时间调度，避免把网络耗时叠加到每轮间隔。持续失败时有界退避。
                 delay = period
                 if self._beat_failures >= 3:

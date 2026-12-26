@@ -1425,12 +1425,11 @@ class NcmClient:
             "/api/listen/together/play/invitation/accept",
             {"roomId": str(room_id), "inviterId": str(inviter_id)},
         )
-        if data.get("code") != 200:
-            raise NcmError(
-                "接受邀请失败（code={}）：{}".format(
-                    data.get("code"), data.get("message") or data.get("msg") or ""
-                )
-            )
+        _check_result(data, "接受一起听邀请")
+        payload = data.get("data")
+        if (payload is False or data.get("result") is False
+                or isinstance(payload, dict) and (payload.get("result") is False or payload.get("success") is False)):
+            raise NcmError("服务端拒绝了这条邀请，请确认房间仍有效。")
         return data
 
     async def together_room_state(self, room_id: str) -> Dict[str, Any]:

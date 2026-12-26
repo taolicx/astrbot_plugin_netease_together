@@ -161,20 +161,20 @@
   },
   "together_card_app": {
     "type": "string",
-    "description": "一起听邀请卡片模板",
+    "description": "手动发送邀请卡片的模板",
     "default": "com.tencent.structmsg",
     "hint": "默认 com.tencent.structmsg。若手机只显示「发送者版本过低」，可改成 com.tencent.music.lua"
   },
   "card_mode": {
     "type": "string",
-    "description": "一起听邀请卡片形式",
+    "description": "手动发送邀请卡片的形式",
     "default": "image",
     "options": [
       "image",
       "json",
       "both"
     ],
-    "hint": "image=图片卡(封面+二维码，最稳)；json=ark 卡片(部分客户端报「发送者版本过低」)；both=两种都发"
+    "hint": "仅影响「/一起听 卡片」。image 为二维码图片，json 为 QQ 卡片，both 为两种都发。建房始终发文字链接。"
   },
   "room_controllers": {
     "description": "房间控制授权",
@@ -294,7 +294,7 @@
       "双通道"
     ],
     "default": "QQ",
-    "hint": "QQ 表示绑定的 AstrBot 会话。网易云和双通道会连接房间，接收听友文字。双通道仅同步主动陪听，不转发私聊。"
+    "hint": "QQ 表示绑定的 AstrBot 会话。网易云和双通道会连接房间，接收听友文字。客户可在 QQ 私聊用「/一起听 绑定」与房间账号配对。普通消息原路回复，双通道同步主动陪听。"
   },
   "chat_save_history": {
     "description": "在 AstrBot 后台聊天列表保存网易云房间对话",
@@ -312,7 +312,7 @@
     "description": "允许房间内点歌和播放控制",
     "type": "bool",
     "default": true,
-    "hint": "限已核实的当前双人房听友，可点歌、切歌、暂停和请求 AI 选歌。不开放账号或房间管理操作。"
+    "hint": "限已核实的当前双人房听友和其绑定的 QQ 私聊，可点歌、切歌、暂停和请求 AI 选歌。不开放账号或房间管理操作。"
   },
   "chat_peer_ids": {
     "description": "允许参与房间聊天的网易云用户 ID",

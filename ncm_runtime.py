@@ -38,9 +38,12 @@ class Runtime:
         self._room_lock = asyncio.Lock()
         self._recovery_event = asyncio.Event()
         self._recreate_after = 0.0
+        self._logged_cooldown = None
         self._auth_lock = asyncio.Lock()
         self._qr_task = None
         self._watch_task = None
+        self._probe_task = None
+        self._probe_data = None
         self._room_id = self._owner = self._admin_chat = ""
         self._ctx_cache = None
         self._auth_check = self._clean_at = self._broadcast_after = 0
@@ -156,9 +159,9 @@ class Runtime:
     async def _cancel(self, attr):
         task = getattr(self, attr, None)
         if task and task is not asyncio.current_task():
+            setattr(self, attr, None)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            setattr(self, attr, None)
 
     async def _start(self):
         if self._watch_task and not self._watch_task.done():
@@ -195,6 +198,8 @@ class Runtime:
         self._watch_task = asyncio.create_task(self._watch_loop())
 
     async def _shutdown(self):
+        await self._cancel("_probe_task")
+        self._probe_data = None
         await self._cancel("_qr_task")
         await self._cancel("_watch_task")
         await self._native.stop()
@@ -247,6 +252,169 @@ class Runtime:
         ):
             await self._kv_set(key, value)
 
+    async def _takeover_room(self, event):
+        """管理员显式接管。核验、切换及持久化与自动恢复共用一把锁。"""
+        async with self._room_lock:
+            if not self._private_admin(event):
+                return "接管仅限管理员私聊。"
+            engine = self.engine
+            current = await engine.current_room()
+            if current.get("inRoom") is False and not current.get("roomId"):
+                if not (self._owner or self._room_id or engine.is_host or engine.host_lost):
+                    return "网易云确认当前没有房间，可以发「/一起听 建房」或分享手机邀请。"
+                # 旧会话仍在时再次确认。单次空状态不应解绑或停止保活。
+                await asyncio.sleep(0.5)
+                current = await engine.current_room()
+                if current.get("inRoom") is False and not current.get("roomId"):
+                    await engine.stop_host_loop()
+                    engine._host = None
+                    engine._host_dead = engine._idle_closed = False
+                    engine._lost_room = {}
+                    engine._joined_chat = ("", "")
+                    engine._last_presence = {}
+                    await self._forget_room()
+                    logger.info("[netease] 管理员接管时两次确认已离房，已解除失效绑定。")
+                    return "网易云两次确认当前没有房间，已清除旧房间绑定。可以发「/一起听 建房」或分享手机邀请。"
+            if (current.get("inRoom") is not True or not current.get("roomId")
+                    or str(current.get("creatorId") or "") in ("", "0", "-1")):
+                return "网易云未返回完整的房间身份，保留原绑定，请稍后重试。"
+            if str(current["creatorId"]) != await engine.my_uid():
+                return "此账号不是房主，不能接管。"
+            await engine.host_attach(current["roomId"], current["creatorId"],
+                                     room_info=current.get("roomInfo"))
+            await self._bind(event, current["roomId"])
+            logger.info("[netease] 已核实房主身份并绑定当前管理员私聊。")
+            return ("已接管原房间并绑定当前私聊。心跳：" + engine.heartbeat_status()
+                    + "。歌单：" + engine.queue_status() + "。\n"
+                    "发「/一起听 链接」获取当前邀请，或发「/一起听 退出」结束原房间。")
+
+    async def _checked_link(self, event, room=""):
+        async with self._room_lock:
+            return await self._checked_link_locked(event, room)
+
+    async def _checked_link_locked(self, event, room):
+        engine = self.engine
+        expected = room or engine.host_room_id
+        if not self._can_share_room(event, expected):
+            raise TogetherError("请先确认机器人是房主，并在绑定会话获取链接。")
+        await engine.verify_host_invite()
+        if self.engine is not engine or not self._can_share_room(event, expected):
+            raise TogetherError("房间或绑定会话已变更，请重新获取邀请。")
+        return engine.host_links()["official"]
+
+    async def _begin_probe(self, event):
+        async with self._room_lock:
+            if not self._private_admin(event) or self._owner != origin(event):
+                return "请在已绑定的管理员私聊发起检测。"
+            if self._probe_task and not self._probe_task.done():
+                return "进房检测正在进行，请发「/一起听 检测结果」查看记录。"
+            link = await self._checked_link_locked(event, self._room_id)
+            engine = self.engine
+            host = engine._host
+            data = {
+                "owner": origin(event), "start": time.monotonic(), "done": False,
+                "events": [], "samples": 0, "unknown": 0, "acks": 0, "rejects": 0,
+                "song": "有" if "songId=&" not in link else "无",
+                "first_ack": host.get("_ackCount", 0), "first_reject": host.get("_rejectCount", 0),
+            }
+            self._probe_data = data
+            self._probe_task = asyncio.create_task(self._observe_join(engine, host, data))
+            return ("开始观察 30 秒。请在手机上打开下方邀请，随后发「/一起听 检测结果」。"
+                    "\n" + link)
+
+    @staticmethod
+    def _member_state(reply, host):
+        if not isinstance(reply, dict) or str(reply.get("code", 200)) != "200":
+            return "状态未知"
+        data = reply.get("data", reply)
+        if not isinstance(data, dict):
+            return "状态未知"
+        room = data.get("roomInfo") or {}
+        if not isinstance(room, dict):
+            return "状态未知"
+        if any(room.get(k) and data.get(k) and str(room[k]) != str(data[k])
+               for k in ("roomId", "creatorId")):
+            return "状态未知"
+        rid = str(room.get("roomId") or data.get("roomId") or "")
+        uid = str(room.get("creatorId") or data.get("creatorId") or "")
+        me = str(host["creatorId"])
+        if data.get("inRoom") is False:
+            return "状态未知" if rid else "接口报告房主离房"
+        if not rid or not uid or uid in {"0", "-1"}:
+            return "状态未知"
+        if rid != str(host["roomId"]) or uid != me:
+            return "房间或房主已变化"
+        users = room.get("roomUsers")
+        if not isinstance(users, list):
+            return "未读到成员列表"
+        ids = {str(u.get("userId") or "") for u in users if isinstance(u, dict)}
+        if not ids or me not in ids or len(ids) != len(users) or ids & {"", "0", "-1"}:
+            return "未读到成员列表"
+        return "检测到听友" if len(ids) > 1 else "只有房主"
+
+    async def _observe_join(self, engine, host, data, *, duration=30.0, interval=2.0):
+        # 仅查询本账号所在房间。无需收集聊天正文、用户标识或邀请原文。
+        start = data["start"]
+        runner = asyncio.current_task()
+
+        def active():
+            return (self._probe_task is runner and self._probe_data is data and self._owner == data["owner"]
+                    and self.engine is engine and engine._host is host)
+
+        def record(state):
+            events = data["events"]
+            if not events or events[-1][1] != state:
+                events.append((int(time.monotonic() - start), state))
+
+        def beats():
+            data["acks"] = host.get("_ackCount", 0) - data["first_ack"]
+            data["rejects"] = host.get("_rejectCount", 0) - data["first_reject"]
+
+        try:
+            while active() and time.monotonic() - start < duration:
+                tick = time.monotonic()
+                try:
+                    reply = await asyncio.wait_for(
+                        engine.client.eapi("listen/together/status/get", {}),
+                        timeout=min(3.0, max(0.01, start + duration - tick)),
+                    )
+                    state = self._member_state(reply, host)
+                except Exception:
+                    state = "状态未知"
+                if not active():
+                    break
+                data["samples"] += 1
+                if state in ("状态未知", "未读到成员列表"):
+                    data["unknown"] += 1
+                record(state)
+                beats()
+                delay = min(start + duration, tick + interval) - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        finally:
+            beats()
+            if not active():
+                record("原房保活或会话已改变，结束观察")
+            data["done"] = True
+
+    def _probe_report(self, event):
+        data = self._probe_data
+        if (not data or not self._private_admin(event) or data["owner"] != origin(event)
+                or time.monotonic() - data["start"] > 600):
+            return "没有本会话最近 10 分钟的记录，请发「/一起听 进房检测」。"
+        observations = " → ".join(f"{t}秒 {state}" for t, state in data["events"])
+        lines = [
+            "进房检测" + ("已结束" if data["done"] else "进行中"),
+            f"邀请带歌曲：{data['song']}。收到心跳确认 {data['acks']} 次，488 拒绝 {data['rejects']} 次。",
+            f"采样 {data['samples']} 次，成员不明 {data['unknown']} 次。",
+            observations or "等待首次采样。",
+        ]
+        if data["rejects"]:
+            lines.append("原房心跳收到 488，先发「/一起听 诊断」确认是否已换房。")
+        else:
+            lines.append("采样可能错过短暂的进出，无法仅凭记录判断手机系统。")
+        return "\n".join(lines)
+
     async def _create_room(self, event):
         async with self._room_lock:
             deny = self._room_denied(event, True)
@@ -267,6 +435,8 @@ class Runtime:
         # 先立登出标记，避免写入中断后旧配置复活。
         async with self._room_lock:
             await self.put_kv_data("cookie_cleared", True)
+            await self._cancel("_probe_task")
+            self._probe_data = None
             await self._native.stop()
             await self._comp.stop()
             await self.engine.stop_host_loop()
@@ -388,10 +558,15 @@ class Runtime:
         if not saved.get("creatorId"):
             raise NcmError("缺少已保存房间的房主信息，请在管理员私聊中确认房间。")
         if str(saved["creatorId"]) != await engine.my_uid():
+            logger.warning("[netease] 后台复核发现账号已变更，取消恢复。")
             engine._host_dead = False
             await self._forget_room()
             return
-        current = await engine.current_room()
+        try:
+            current = await engine.current_room()
+        except NcmError:
+            logger.warning("[netease] 后台复核暂时无法获取账号状态，保留绑定。")
+            raise
         if current.get("inRoom") is True:
             if not current.get("roomId") or str(current.get("creatorId") or "") in ("", "0", "-1"):
                 raise NcmError("房间身份信息不全，保留绑定，稍后重新核实。")
@@ -399,6 +574,7 @@ class Runtime:
                 current["roomId"] != saved.get("roomId")
                 or current["creatorId"] != await engine.my_uid()
             ):
+                logger.info("[netease] 后台复核发现已换房或房主改变，取消恢复。")
                 engine._host_dead = False
                 await self._forget_room()
                 if self._admin_chat:
@@ -407,23 +583,30 @@ class Runtime:
                     )
                 return
             try:
-                await engine.host_attach(current["roomId"], current["creatorId"])
+                await engine.host_attach(current["roomId"], current["creatorId"],
+                                         room_info=current.get("roomInfo"))
             except Exception:
                 engine._host_dead = True
                 raise
-            engine._host["createdAt"] = saved.get("createdAt") or time.time()
             self._room_id = current["roomId"]
             await self._persist_host()
+            logger.info("[netease] 后台复核确认仍在原房，已启动心跳任务。")
         elif current.get("inRoom") is not False or current.get("roomId"):
             raise NcmError("房间状态不明确，暂不重建。")
         elif (not saved.get("displaced") and self._owner
               and self._c("auto_recreate_room", True)):
             if time.monotonic() < self._recreate_after:
+                if self._logged_cooldown != self._recreate_after:
+                    self._logged_cooldown = self._recreate_after
+                    logger.info("[netease] 后台复核确认离房，重建冷却还剩约 %.0f 秒。",
+                                max(0.0, self._recreate_after - time.monotonic()))
                 return
             # 短时间连续失效时避免循环建房和重复发邀请。每次重试仍先复核账号。
             self._recreate_after = time.monotonic() + 60
+            logger.info("[netease] 后台复核确认离房，开始重建房间。")
             await self._new_link(await engine.host_create())
         else:
+            logger.info("[netease] 后台复核确认离房，不满足自动重建条件。")
             await self._forget_room()
             engine._host_dead = False
 
@@ -436,10 +619,14 @@ class Runtime:
         await self._kv_set("room_id", self._room_id)
         await self._persist_host()
         if self._owner:
-            await self._say_in(
+            sent = await self._say_in(
                 self._owner,
                 "一起听已换房，点新链接进入：\n" + info["links"]["official"],
             )
+            if sent:
+                logger.info("[netease] 换房完成，新邀请已提交至绑定会话。")
+            else:
+                logger.warning("[netease] 换房完成，新邀请未能提交至绑定会话。")
 
     async def _maintenance(self):
         engine = self.engine
@@ -534,7 +721,8 @@ class Runtime:
                 self._comp.spawn("换歌播报", self._push_watchers, snap)
 
     async def _watch_loop(self):
-        while True:
+        runner = self._watch_task
+        while self._watch_task is runner:
             delay = self.tick_seconds()
             self._recovery_event.clear()
             try:
@@ -550,6 +738,8 @@ class Runtime:
                 logger.warning(
                     "[netease] 房间维护失败，%ss 后重试：%s", delay, type(exc).__name__
                 )
+            if self._watch_task is not runner:
+                return
             # 房主丢失时打断常规轮询或长退避，仍由唯一维护任务在房间锁内复核。
             if self.engine.host_lost:
                 delay = min(delay, 12)

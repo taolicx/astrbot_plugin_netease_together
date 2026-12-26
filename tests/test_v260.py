@@ -335,7 +335,7 @@ class NativePipeline(unittest.IsolatedAsyncioTestCase):
             link.send.assert_not_awaited()
 
     async def test_pending_message_cannot_gain_shared_identity(self):
-        earlier = time.monotonic() - 1
+        earlier = time.perf_counter() - 1
         await self.cmd("绑定 202")
         await bridge.dispatch(
             self.n, self.key, self.link, "旧消息", recorded=True, received_at=earlier

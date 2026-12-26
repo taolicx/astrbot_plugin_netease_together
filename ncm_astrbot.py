@@ -20,8 +20,10 @@ from astrbot.api.platform import (
 
 try:
     from .ncm_companion import scope_key
+    from .ncm_identity import binding_key, private_owner, pairing_message, qq_origin
 except ImportError:
     from ncm_companion import scope_key
+    from ncm_identity import binding_key, private_owner, pairing_message, qq_origin
 
 PLUGIN = "astrbot_plugin_netease_together"
 PLATFORM = "netease_together"
@@ -37,24 +39,42 @@ PLAY_TOOLS = {
 }
 
 
-def private_owner(owner):
-    parts = owner.split(":", 2)
-    return (
-        len(parts) == 3
-        and bool(parts[0])
-        and parts[1] == "FriendMessage"
-        and bool(parts[2])
-    )
-
-
-def binding_key(uid, owner):
-    return scope_key("native_personal_v1", uid, owner)
+async def route(plugin, key):
+    return await plugin._native.customers.route(key.uid, key.peer, key.owner)
 
 
 async def linked(plugin, key):
-    if not private_owner(key.owner):
-        return False
-    return await plugin._kv_get(binding_key(key.uid, key.owner), "") == key.peer
+    return bool(await route(plugin, key))
+
+
+async def customer_event(plugin, event):
+    """QQ 与房间共用安全的播放控制，QQ 回包仍由原事件负责。"""
+    if isinstance(event, RoomEvent):
+        return event
+    dest = qq_origin(event)
+    n = getattr(plugin, "_native", None)
+    if not dest or n is None:
+        return None
+    key, link = n.key, n.link
+    if not key or not n.valid(key, link):
+        return None
+    cached = event.get_extra("netease_customer_guard")
+    if cached:
+        return cached if cached.active() else None
+    version = n.binding_changed
+    try:
+        if (await n.customers.peer(key.uid, dest) != key.peer
+                or not await n.verify(key, link) or version != n.binding_changed):
+            return None
+    except Exception:
+        return None
+    # 两个工具可能并发等待成员查询，查询结束后再取一次本轮对象。
+    cached = event.get_extra("netease_customer_guard")
+    if cached:
+        return cached if cached.active() else None
+    guard = RoomEvent(n, key, link, event.message_str, True, dest)
+    event.set_extra("netease_customer_guard", guard)
+    return guard
 
 
 async def bind_peer(native, owner, text):
@@ -65,13 +85,21 @@ async def bind_peer(native, owner, text):
         return "请在已登录的管理员私聊中操作。"
     storage = binding_key(uid, owner)
     if text == "解绑":
+        existing = await native.customers.peer(uid, owner)
+        if existing:
+            return await native.customers.unlink(uid, owner, existing)
+        previous = await p.get_kv_data(storage, "")
         await p.put_kv_data(storage, "")
         if native.key and native.key.owner == owner:
+            await native.customers.changed(previous)
             await native.stop()
         return "已解除本会话共享。原聊天记录仍可在后台查看。"
     key, link = native.key, native.link
     if key is None or key.owner != owner or not await native.verify(key, link):
         return "请先在本私聊建房并开启网易云聊天，等双方进房、聊天已连接后再绑定。"
+    rows = await native.customers.records(uid)
+    if key.peer in rows or owner in rows.values():
+        return "已有客户绑定。请先在本人 QQ 使用 /一起听 解绑，不能覆盖他人的绑定。"
     if text == "绑定":
         if await linked(p, key):
             return "已共享当前私聊。发送 /一起听 聊天 解绑 可取消共享。"
@@ -82,14 +110,14 @@ async def bind_peer(native, owner, text):
     if text.split() != ["绑定", key.peer] or not native.valid(key, link):
         return "绑定失败，指定 ID 与当前听友不一致。"
     await p.put_kv_data(storage, key.peer)
-    native.binding_changed = time.monotonic()
+    await native.customers.changed(key.peer)
     return "已绑定当前听友。从下一条消息起共用本私聊的人设、上下文和普通工具，回复仍发到网易云。"
 
 
 async def archive(native, key, role, text):
     """单独的后台聊天记录，不把 QQ 私聊内容写入镜像。只存文字和获回执的回复。"""
     p = native.p
-    if not p._c("chat_save_history", True):
+    if not p._c("chat_save_history", True) or (role == "user" and pairing_message(text)):
         return
     mgr = getattr(p.context, "message_history_manager", None)
     if mgr is None:
@@ -130,6 +158,29 @@ async def archive(native, key, role, text):
         logger.warning("[netease] 后台记录写入失败：%s", type(exc).__name__)
 
 
+def restrict_idle_tools(plugin, req):
+    """离房后可查公共音乐和自己的统计，但不向模型提供房间或账号操作。"""
+    tools = getattr(req, "func_tool", None)
+    if tools:
+        allowed = {"netease_search_music", "netease_get_lyric", "netease_listening_memory"}
+        if not plugin._llm_enabled():
+            allowed.clear()
+        scoped = copy(tools)
+        scoped.tools = [
+            tool for tool in tools.tools
+            if not tool.name.startswith("netease_") or tool.name in allowed
+        ]
+        req.func_tool = scoped
+
+
+class _Sender:
+    def __init__(self, uid):
+        self.uid = uid
+
+    def get_sender_id(self):
+        return self.uid
+
+
 class NativeOnly(filter.CustomFilter):
     def filter(self, event, cfg):
         return isinstance(event, RoomEvent)
@@ -138,7 +189,7 @@ class NativeOnly(filter.CustomFilter):
 class RoomEvent(AstrMessageEvent):
     """原生事件使用独立的平台身份。只在已绑定时共享私聊的会话标识。"""
 
-    def __init__(self, native, key, link, text, shared):
+    def __init__(self, native, key, link, text, shared, dest=""):
         self.native = native
         self.key, self.link, self.shared = key, link, shared
         self.finished = asyncio.Event()
@@ -150,7 +201,13 @@ class RoomEvent(AstrMessageEvent):
         msg = AstrBotMessage()
         msg.type = MessageType.FRIEND_MESSAGE
         msg.self_id = f"ncm_{key.uid}"
-        msg.sender = MessageMember(user_id=f"ncm_{key.peer}", nickname="网易云听友")
+        sender = f"ncm_{key.peer}"
+        if shared and dest and dest != key.owner:
+            uid = dest.split(":", 2)[-1]
+            # 普通客户的 QQ 身份可供按发送者记忆的插件使用。管理账号只共享会话。
+            if not native.p._is_admin(_Sender(uid)):
+                sender = uid
+        msg.sender = MessageMember(user_id=sender, nickname="网易云听友")
         msg.session_id = scope_key("private", key.uid, key.owner, key.peer)
         msg.message_id = uuid4().hex
         msg.message_str = text
@@ -160,7 +217,7 @@ class RoomEvent(AstrMessageEvent):
         meta = PlatformMetadata(name=PLATFORM, description="网易云一起听", id=PLATFORM)
         super().__init__(text, msg, meta, msg.session_id)
         if shared:
-            self.unified_msg_origin = key.owner
+            self.unified_msg_origin = dest or key.owner
             msg.session_id = self.session_id
         self.set_extra("_api_key_allow_admin_role", False)
         self.set_extra("netease_together", True)
@@ -223,7 +280,7 @@ class RoomEvent(AstrMessageEvent):
             return
         for start in range(0, len(text), 500):
             if not self.active() or not await self.native.send(
-                self.key, self.link, text[start : start + 500]
+                self.key, self.link, text[start : start + 500], guard=self.active
             ):
                 return
         await super().send(message)
@@ -242,6 +299,8 @@ class RoomEvent(AstrMessageEvent):
         if not tools:
             return
         allowed = set(READ_TOOLS)
+        if self.shared:
+            allowed.add("netease_listening_memory")
         if self.native.p._c("chat_allow_control", True) and not self.action_taken:
             allowed.update(PLAY_TOOLS)
         if not self.native.p._llm_enabled():
@@ -275,7 +334,7 @@ class RoomEvent(AstrMessageEvent):
                         )
                 else:
                     self.action_result = await self.native.control(
-                        self.key, self.link, action, arg
+                        self.key, self.link, action, arg, guard=self.active
                     )
             except Exception as exc:
                 logger.warning("[netease] 房间操作未确认：%s", type(exc).__name__)
@@ -284,12 +343,18 @@ class RoomEvent(AstrMessageEvent):
 
 async def dispatch(native, key, link, text, *, recorded=False, received_at=None):
     p = native.p
-    shared = await linked(p, key)
+    if pairing_message(text):
+        await native.pair(key, link, text, received_at)
+        return
+    version = native.binding_changed
+    dest = await route(p, key)
+    if version != native.binding_changed:
+        return
     if received_at is not None and received_at < native.binding_changed:
         return
     if not native.valid(key, link):
         return
-    event = RoomEvent(native, key, link, text, shared)
+    event = RoomEvent(native, key, link, text, bool(dest), dest)
     if not recorded:
         await archive(native, key, "user", text)
     if not event.active():
