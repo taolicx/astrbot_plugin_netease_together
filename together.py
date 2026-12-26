@@ -41,6 +41,31 @@ class TogetherError(Exception):
     """一起听操作失败（房间不在、房间失活、对端未同步等）。"""
 
 
+def _playlist_ids(playlist: Dict[str, Any]) -> Optional[List[str]]:
+    """明确的空列表允许加歌。缺字段或损坏的条目不能用来生成 REPLACE。"""
+    items = playlist.get("displayList", playlist.get("list", playlist.get("songs")))
+    if isinstance(items, dict):
+        items = items.get("result")
+    if not isinstance(items, list):
+        return None
+    ids = []
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("songId") or item.get("id")
+        sid = str(item)
+        if not sid.isascii() or not sid.isdigit() or not sid.strip("0"):
+            return None
+        ids.append(sid)
+    return ids
+
+
+def _verified_ids(snapshot: Dict[str, Any]) -> List[str]:
+    ids = snapshot.get("ids")
+    if snapshot.get("queueComplete") is False or not isinstance(ids, list):
+        raise TogetherError("未读到完整房间歌单，已保留原队列，请稍后重试。")
+    return [str(x) for x in ids]
+
+
 class TogetherEngine:
     """把 HTTP 接口组合成「人话级」动作。"""
 
@@ -168,8 +193,13 @@ class TogetherEngine:
         self, room_id: str, data: Dict[str, Any], host: bool = False
     ) -> Dict[str, Any]:
         play = dict(data.get("playCommand") or {})
-        playlist = data.get("playlist") or {}
+        playlist = data.get("playlist")
+        if not isinstance(playlist, dict):
+            playlist = {}
         room_info0 = data.get("roomInfo") or {}
+        source_room = room_info0.get("roomId") or data.get("roomId")
+        if source_room and str(source_room) != str(room_id):
+            raise TogetherError("收到其他房间的状态，已取消操作。")
 
         # ---- 谁才是「现在真的在放」的判据 ----
         # playCommand 只是「最后一条命令」。如果最后一条是机器人自己发的，
@@ -280,19 +310,8 @@ class TogetherEngine:
             "user": str(play.get("userId") or ""),
         }
 
-        raw_items = playlist.get("displayList")
-        if isinstance(raw_items, dict):
-            raw_items = raw_items.get("result")
-        if not isinstance(raw_items, list):
-            raw_items = playlist.get("list") or playlist.get("songs") or []
-        ids: List[str] = []
-        for item in raw_items:
-            if isinstance(item, dict):
-                song_id = item.get("songId") or item.get("id")
-            else:
-                song_id = item
-            if song_id:
-                ids.append(str(song_id))
+        parsed_ids = _playlist_ids(playlist)
+        ids = parsed_ids or []
 
         target = str(play.get("targetSongId") or play.get("songId") or "")
         seq = int(play.get("clientSeq") or 0)
@@ -470,6 +489,7 @@ class TogetherEngine:
             "elapsed": round(max(0.0, elapsed), 2),
             "duration": round(duration, 2),
             "ids": ids,
+            "queueComplete": parsed_ids is not None,
             "index": index,
             "total": len(ids),
             "versions": versions,
@@ -671,7 +691,7 @@ class TogetherEngine:
         所以这里一律「算出目标列表 → 整体覆盖」，而不是发增量命令。
         """
         snapshot = await self.snapshot(room_id)
-        ids = [str(x) for x in (snapshot.get("ids") or [])]
+        ids = _verified_ids(snapshot)
         if not ids and action not in (
             "insert", "插入", "插播", "插队", "next", "下一首"
         ):
@@ -1056,17 +1076,32 @@ class TogetherEngine:
         return "close" if now - self.last_activity > self.idle_grace else "rotate"
 
 
-    async def leave(self, room_id: str) -> Dict[str, Any]:
-        if self._host and str(self._host.get("roomId")) == str(room_id):
-            await self.stop_host_loop()
+    async def _end_room(self, room_id: str, host: bool) -> Dict[str, Any]:
+        end = self.client.host_room_end if host else self.client.together_end
+        try:
+            return await end(room_id)
+        except nc.NcmError as exc:
+            # 请求超时也可能已在服务端生效。只用明确的离房状态消除歧义。
             try:
-                data = await self.client.host_room_end(room_id)
-            except BaseException:
+                state = await self.current_room()
+            except nc.NcmError:
+                raise TogetherError("未能确认退出，保留本地绑定，请稍后重试。") from exc
+            if state["inRoom"] and state["roomId"] == room_id:
+                raise TogetherError("仍在原房间，未退出，请稍后重试。") from exc
+            return {"code": 200, "verifiedByStatus": True}
+
+    async def leave(self, room_id: str) -> Dict[str, Any]:
+        host = self.is_host and self.host_room_id == str(room_id)
+        if host:
+            await self.stop_host_loop()
+        try:
+            data = await self._end_room(str(room_id), host)
+        except BaseException:
+            if host:
                 self.start_host_loop()
-                raise
+            raise
+        if host:
             self._host = None
-        else:
-            data = await self.client.together_end(room_id)
         self._host_dead = self._idle_closed = False
         self._clock.pop(room_id, None)
         return data
@@ -1210,10 +1245,11 @@ class TogetherEngine:
         return {"roomId": str(room_id), "links": self.host_links(), "snapshot": snapshot}
 
     async def host_refresh_playlist(self) -> Dict[str, Any]:
+        host = self._host
         snapshot = await self.snapshot(self.host_room_id)
-        if self._host is None:
-            return snapshot
-        ids = [str(x) for x in (snapshot.get("ids") or [])]
+        if host is None or self._host is not host:
+            raise TogetherError("房间已变化，取消本次操作。")
+        ids = _verified_ids(snapshot)
         self._host["songIds"] = ids
         versions = snapshot.get("versions") or []
         if versions:
@@ -1224,13 +1260,13 @@ class TogetherEngine:
         return snapshot
 
     async def host_edit_list(
-        self, mutate: Any, verify: Any, retries: int = 2
+        self, mutate: Any, verify: Any, retries: int = 2, *, can_commit=None
     ) -> List[str]:
         async with self._queue_lock:
-            return await self._host_edit_list(mutate, verify, retries)
+            return await self._host_edit_list(mutate, verify, retries, can_commit=can_commit)
 
     async def _host_edit_list(
-        self, mutate: Any, verify: Any, retries: int = 2
+        self, mutate: Any, verify: Any, retries: int = 2, *, can_commit=None
     ) -> List[str]:
         """读最新歌单 → mutate(ids) → 写回 → 回读 verify。
 
@@ -1245,22 +1281,27 @@ class TogetherEngine:
         for _ in range(max(1, retries + 1)):
             try:
                 fresh = await self.host_refresh_playlist()
-                live = [str(x) for x in (fresh.get("ids") or [])]
+                live = _verified_ids(fresh)
             except Exception as exc:
                 raise TogetherError(
                     "读取服务端最新歌单失败，没有修改房间列表。请稍后重试。"
                 ) from exc
             wanted = [str(x) for x in (mutate(list(live)) or [])]
+            if wanted == live:
+                if verify(live):
+                    return live
+                raise TogetherError("房间歌单已变化，没有修改列表。")
+            uid = await self.my_uid()
+            if can_commit is not None and not await can_commit(fresh):
+                raise TogetherError("共同播放状态已变化，已取消排队。")
+            if room != self.host_room_id:
+                raise TogetherError("房间已变化，取消改写。")
             version = int(time.time() * 1000)
-            await self.client.host_sync_list(
-                room, await self.my_uid(), wanted, version
-            )
-            self._host["songIds"] = list(wanted)
-            self._host["version"] = version
+            await self.client.host_sync_list(room, uid, wanted, version)
             await asyncio.sleep(0.25)
             try:
                 check = await self.host_refresh_playlist()
-                live = [str(x) for x in (check.get("ids") or [])]
+                live = _verified_ids(check)
             except Exception as exc:
                 raise TogetherError(
                     "歌单修改已提交，但无法读取服务端校验结果，暂不继续改写。"
@@ -1313,13 +1354,16 @@ class TogetherEngine:
         if not self._host:
             raise TogetherError("只有房主可以改播放模式。")
         async with self._queue_lock:
+            room = self.host_room_id
+            uid = await self.my_uid()
             fresh = await self.host_refresh_playlist()
-            ids = list(fresh.get("ids") or [])
+            ids = _verified_ids(fresh)
+            if room != self.host_room_id:
+                raise TogetherError("房间已变化，取消改写。")
             version = int(time.time() * 1000)
-            await self.client.host_sync_list(
-                self.host_room_id, await self.my_uid(), ids, version, play_mode=mode
-            )
-            self._host["playMode"] = mode
+            await self.client.host_sync_list(room, uid, ids, version, play_mode=mode)
+            if room == self.host_room_id:
+                self._host["playMode"] = mode
         return mode
 
     async def host_set_song(
@@ -1337,50 +1381,34 @@ class TogetherEngine:
         self.touch()
         room = self.host_room_id
         target = str(song_id)
-        former = str(self._host.get("songId") or "")
-        # 关键：房间歌单是两边共写的。对方用手机进房后，他手机上的播放队列会整批
-        # 合进房间里（实测一次进了 240 首），任何改写都必须先读服务端的最新列表，
-        # 否则本地这份旧缓存一 REPLACE 就把人家刚加的歌全冲掉。
-        try:
-            fresh = await self.host_refresh_playlist()
-            ids = [str(x) for x in (fresh.get("ids") or [])]
-        except Exception as exc:
-            raise TogetherError(
-                "读取服务端最新歌单失败，没有修改列表或切歌。请稍后重试。"
-            ) from exc
-        if target not in ids:
-            ids.append(target)
-        # 歌单是两边共写的：写进去之后回读一次，被对方的列表覆盖了就补一次。
-        # 窗口只有几百毫秒，但群里两个人同时点歌就一定会撞上。
-        verified = False
-        user_id = await self.my_uid()
-        for attempt in range(3):
-            version = int(time.time() * 1000)
-            await self.client.host_sync_list(room, user_id, ids, version)
-            self._host["songIds"] = list(ids)
-            self._host["version"] = version
-            await asyncio.sleep(0.25)
+        # 仅在目标缺席时追加。冲突后从服务端重新读，绝不复用旧队列。
+        for attempt in range(4):
             try:
-                check = await self.host_refresh_playlist()
+                fresh = await self.host_refresh_playlist()
+                ids = _verified_ids(fresh)
             except Exception as exc:
                 raise TogetherError(
-                    "歌单写入后无法读取校验结果，没有发送切歌指令。"
+                    "无法核实房间歌单，已停止改写和切歌，请稍后重试。"
                 ) from exc
-            live_ids = [str(x) for x in (check.get("ids") or [])]
-            if target in live_ids:
-                ids = live_ids
-                verified = True
+            if target in ids:
                 break
-            if attempt < 2:
-                ids = live_ids
-                if target not in ids:
-                    ids.append(target)
-
-        if not verified:
-            raise TogetherError(
-                "服务端尚未确认这首歌进入房间歌单，没有发送切歌指令。请检查房间后重试。"
+            if attempt == 3:
+                raise TogetherError("歌单未确认添加成功，已取消切歌。")
+            uid = await self.my_uid()
+            if self.host_room_id != room:
+                raise TogetherError("房间已变化，取消加歌。")
+            await self.client.host_sync_list(
+                room, uid, ids + [target], int(time.time() * 1000)
             )
+            await asyncio.sleep(0.25)
+        return await self._play_existing(room, fresh, target, duration_ms)
 
+    async def _play_existing(
+        self, room: str, snapshot: Dict[str, Any], target: str, duration_ms: int = 0
+    ) -> Dict[str, Any]:
+        if room != self.host_room_id or target not in _verified_ids(snapshot):
+            raise TogetherError("房间或歌单已变化，取消切歌。")
+        former = str(snapshot.get("songId") or self._host.get("songId") or "")
         command = "GOTO" if former and former != target else "PLAY"
         await self.client.host_play_command(
             room,
@@ -1390,6 +1418,8 @@ class TogetherEngine:
             target_song_id=target,
             play_status="PLAY",
         )
+        if room != self.host_room_id:
+            raise TogetherError("房间已变化，停止更新本地进度。")
         self._clock[room] = {
             "seq": int((self._clock.get(room) or {}).get("seq") or 0) + 1,
             "song": target,
@@ -1453,18 +1483,17 @@ class TogetherEngine:
         return await self.snapshot(room)
 
     async def host_step(self, forward: bool) -> Dict[str, Any]:
-        if not self._host:
-            raise TogetherError("当前不是房主：/一起听 建房")
-        self.touch()
-        snapshot = await self.snapshot(self.host_room_id)
-        ids = [str(x) for x in (snapshot.get("ids") or [])]
-        if not ids:
-            raise TogetherError("房间歌单是空的，先「/一起听 加 歌名」。")
-        if len(ids) == 1:
-            # 只有一首时「下一首」= 从头再放一遍，比报错好用
-            return await self.host_set_song(ids[0])
-        index = (int(snapshot.get("index") or 0) + (1 if forward else -1)) % len(ids)
-        return await self.host_set_song(ids[index])
+        async with self._queue_lock:
+            if not self._host:
+                raise TogetherError("当前不是房主：/一起听 建房")
+            self.touch()
+            room = self.host_room_id
+            snapshot = await self.host_refresh_playlist()
+            ids = _verified_ids(snapshot)
+            if not ids:
+                raise TogetherError("房间歌单是空的，先「/一起听 加 歌名」。")
+            index = (int(snapshot.get("index") or 0) + (1 if forward else -1)) % len(ids)
+            return await self._play_existing(room, snapshot, ids[index])
 
     def host_elapsed_ms(self) -> int:
         room = self.host_room_id
@@ -1510,17 +1539,13 @@ class TogetherEngine:
             return False
         # 到点了 —— 先核实：真的还在放、放的还是这首吗？
         snap = await self.host_sync_status()
-        if snap:
-            if str(snap.get("playStatus") or "") != "PLAY":
-                return False
-            if str(snap.get("songId") or "") != song_id:
-                return False
-        ids = [str(x) for x in (st.get("songIds") or [])]
-        if len(ids) < 2:
-            await self.host_set_song(song_id)
-            return True
-        index = ids.index(song_id) if song_id in ids else -1
-        await self.host_set_song(ids[(index + 1) % len(ids)])
+        if (
+            not snap or snap.get("playStatus") != "PLAY"
+            or str(snap.get("songId") or "") != song_id
+            or snap.get("queueComplete") is False or not snap.get("ids")
+        ):
+            return False
+        await self.host_step(True)
         return True
 
     def partner_active(self, window: float = 120.0) -> bool:

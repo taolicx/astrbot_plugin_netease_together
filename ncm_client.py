@@ -61,6 +61,31 @@ class NcmAuthRequired(NcmError):
 # --------------------------------------------------------------------------- #
 # 小工具
 # --------------------------------------------------------------------------- #
+def _check_http(status: int, path: str) -> None:
+    if not 200 <= status < 300:
+        raise NcmError(f"接口 {path} 返回 HTTP {status}，请稍后重试。")
+
+
+def _check_result(data: Dict[str, Any], action: str) -> None:
+    """只有明确成功才能改变本地状态。HTTP 200 也可能携带业务错误。"""
+    code = str(data.get("code"))
+    if code == "301":
+        raise NcmAuthRequired(f"{action}需要重新登录，请私聊发送 /ncm 扫码。")
+    if code not in ("0", "200") or data.get("success") is False:
+        raise NcmError(f"{action}未获服务端确认（code={code}）。")
+
+
+def _check_exit(data: Dict[str, Any]) -> Dict[str, Any]:
+    _check_result(data, "退出一起听")
+    result = data.get("data")
+    rejected = isinstance(result, dict) and (
+        result.get("result") is False or result.get("success") is False
+    )
+    if result is False or data.get("result") is False or rejected:
+        raise NcmError("服务端未确认退出一起听。")
+    return data
+
+
 def cookie_value(cookie: str, key: str) -> str:
     """从 ``a=1; b=2`` 形式的 Cookie 串里取某个键。"""
     for part in (cookie or "").split(";"):
@@ -583,6 +608,7 @@ class NcmClient:
         status, payload, text, _ = await self._request(
             "GET", path, params=params, **kwargs
         )
+        _check_http(status, path)
         if not isinstance(payload, dict):
             raise NcmError(
                 "接口 {} 返回非 JSON（HTTP {}）：{}".format(
@@ -609,6 +635,7 @@ class NcmClient:
         status, payload, text, _ = await self._request(
             "POST", path, params=params or None, form=form, **kwargs
         )
+        _check_http(status, path)
         if not isinstance(payload, dict):
             raise NcmError(
                 "接口 {} 返回非 JSON（HTTP {}）：{}".format(
@@ -670,6 +697,7 @@ class NcmClient:
             raise NcmError("eapi 网络错误：{}".format(exc)) from exc
 
         self._absorb_set_cookies(cookies)
+        _check_http(status, api_path)
         text = eapi_crypto.decrypt_response(raw)
         if not text.strip():
             raise NcmError(
@@ -687,23 +715,20 @@ class NcmClient:
             )
         if not isinstance(data, dict):
             raise NcmError("eapi {} 返回结构异常".format(api_path))
-        code = int(data.get("code") or 0)
-        if code == 301:
-            raise NcmAuthRequired(
-                "房主模式需要登录 Cookie：/ncm cookie MUSIC_U=...; __csrf=..."
-            )
-        if code not in (0, 200):
-            raise NcmError(
-                "eapi {} 失败 code={} {}".format(
-                    api_path, code, (data.get("message") or data.get("msg") or "")[:80]
-                )
-            )
+        _check_result(data, api_path)
         return data
 
     # -- 账号 ------------------------------------------------------------- #
     async def account(self) -> Dict[str, Any]:
         data = await self._api_get("/api/nuser/account/get")
-        profile = data.get("profile") or {}
+        if str(data.get("code")) == "301":
+            return {"loggedIn": False, "userId": "", "raw": data}
+        _check_result(data, "查询账号")
+        profile = data.get("profile")
+        if profile is None and "profile" in data and not data.get("account"):
+            return {"loggedIn": False, "userId": "", "raw": data}
+        if not isinstance(profile, dict) or not profile.get("userId"):
+            raise NcmError("账号资料暂不完整，请稍后重试。")
         return {
             "loggedIn": bool(profile.get("userId")),
             "userId": str(profile.get("userId") or ""),
@@ -1325,13 +1350,22 @@ class NcmClient:
         """当前账号是否在房间里：``{"inRoom": bool, "roomInfo": {...}}``。"""
         self._require_login("一起听")
         data = await self._api_post("/api/listen/together/status/get", {})
-        payload = data.get("data") or {}
-        if (not isinstance(payload, dict) or not isinstance(payload.get("inRoom"), (bool, int))
-                or (payload["inRoom"] and not (payload.get("roomInfo") or {}).get("roomId"))):
+        _check_result(data, "查询一起听房间")
+        payload = data.get("data")
+        active = payload.get("inRoom") if isinstance(payload, dict) else None
+        info = payload.get("roomInfo") if isinstance(payload, dict) else None
+        if info is None:
+            info = {}
+        if (
+            not isinstance(active, (bool, int))
+            or active not in (0, 1)
+            or not isinstance(info, dict)
+            or bool(active) != bool(info.get("roomId"))
+        ):
             raise NcmError("房间状态暂不可用，保留原房间。")
         return {
-            "inRoom": bool(payload.get("inRoom")),
-            "roomInfo": payload.get("roomInfo") or {},
+            "inRoom": bool(active),
+            "roomInfo": info,
             "raw": data,
         }
 
@@ -1411,7 +1445,7 @@ class NcmClient:
             "/api/listen/together/end/v2",
             {"roomId": str(room_id), "shareInfo": "{}"},
         )
-        return data
+        return _check_exit(data)
 
     async def together_invite(self, room_id: str, acceptor_id: str) -> Dict[str, Any]:
         self._require_login("发送一起听邀请")
@@ -1430,13 +1464,16 @@ class NcmClient:
         self._require_login("创建一起听房间")
         try:
             data = await self.eapi("listen/together/room/create", {})
+        except NcmAuthRequired:
+            raise
         except NcmError as exc:
             # eapi 建房偶发被拒时，退回明文档位（refer 是客户端埋点语义，缺了会被当异常来源）
-            if "301" in str(exc) or "加密" in str(exc):
+            if "加密" in str(exc):
                 raise
             data = await self._api_post(
                 "/api/listen/together/room/create", {"refer": "songplay_more"}
             )
+        _check_result(data, "创建一起听房间")
         payload = data.get("data") or data
         room = payload.get("roomInfo") or {}
         return {
@@ -1545,8 +1582,11 @@ class NcmClient:
     async def host_room_end(self, room_id: str) -> Dict[str, Any]:
         self._require_login("结束一起听房间")
         try:
-            return await self.eapi(
+            data = await self.eapi(
                 "listen/together/end/v2", {"roomId": str(room_id)}
             )
+        except NcmAuthRequired:
+            raise
         except NcmError:
             return await self.together_end(room_id)
+        return _check_exit(data)

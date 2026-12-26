@@ -5,7 +5,7 @@
 ## 安装或更新
 
 1. 在 AstrBot 后台停用旧插件。保留原 AstrBot 数据目录和插件名，不要同时运行两个版本。
-2. 下载 [v2.4.0 源码 ZIP](https://github.com/taolicx/astrbot_plugin_netease_together/archive/refs/tags/v2.4.0.zip)，私有仓库需要先登录。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
+2. 下载 [v2.4.1 源码 ZIP](https://github.com/taolicx/astrbot_plugin_netease_together/archive/refs/tags/v2.4.1.zip)，私有仓库需要先登录。可在 WebUI 上传，或解压到 AstrBot 根目录下的 `data\plugins\astrbot_plugin_netease_together`。确认该目录直接包含 `main.py` 和 `metadata.yaml`，避免多套一层版本目录。
 3. 使用启动 AstrBot 的同一个 Python 安装依赖。以下示例假定为源码部署，路径请换成实际目录。整合包用它自带的依赖管理入口或解释器。
 
 ```powershell
@@ -15,6 +15,8 @@ Set-Location 'D:\AstrBot'
 ```
 
 4. 在 WebUI 启用插件。管理员私聊依次发送 `/ncm 扫码`、`/ncm 状态`、`/一起听 诊断`、`/一起听 建房`。另一账号用手机进房后播放一首歌，约两轮采样后查 `/一起听 记忆`。升级旧房间的操作见 [README](README.md)。
+
+从 v2.4.0 升级时继续使用原数据目录。若使用 AstrBotLauncher，保留启动器的现有启动方式，避免重复注册任务。管理员私聊的 `/一起听 诊断` 会报告是否检测到聊天室编号。当前版本的 AI 陪听消息仍在绑定会话中发送，无需安装聊天 SDK。
 
 ## 服务账号和字体
 

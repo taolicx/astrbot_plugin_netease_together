@@ -315,7 +315,9 @@ class TestRelease(unittest.IsolatedAsyncioTestCase):
         self.p.client.playlist_add_songs.assert_awaited_once_with("888", ["101"])
 
     def test_qr_and_selective_cleanup(self):
-        image = Path(self.p._make_qr_image("https://example.org/"))
+        path = self.p._make_qr_image("https://example.org/")
+        self.assertTrue(path, "二维码未生成，请检查 qrcode 和 Pillow 依赖。")
+        image = Path(path)
         self.assertEqual(image.read_bytes()[:4], b"\x89PNG")
         other = image.parent / "other.png"
         other.touch()

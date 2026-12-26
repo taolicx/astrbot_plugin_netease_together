@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import hashlib
 import inspect
 import json
 import random
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from astrbot.api import logger
 
@@ -35,7 +36,13 @@ def summarize(book, days=0):
         rows = [v for k, v in book.get("days", {}).items() if k >= start]
         seconds = sum(row["seconds"] for row in rows)
         plays = sum(row["plays"] for row in rows)
-        recent = [r for r in book.get("recent", []) if r["day"] >= start]
+        recent = [
+            r for r in book.get("recent", [])
+            if r.get("lastDay", r["day"]) >= start
+        ]
+        # 跨午夜的一次播放在当日可见，周报和累计仍只计一次。
+        if book.get("days", {}).get(start, {}).get("continued"):
+            plays += 1
     else:
         seconds, plays = book.get("seconds", 0), book.get("plays", 0)
         recent = book.get("recent", [])
@@ -64,6 +71,7 @@ class Companion:
         self.tasks = {}
         self.peer = self.sid = self.key = self.scope = ""
         self.sample = None
+        self.playing = False
         self.mood = ""
         self.mood_until = 0
         self.serial = 0
@@ -78,6 +86,14 @@ class Companion:
         await asyncio.gather(*pending, return_exceptions=True)
         self.tasks.clear()
         self.peer = self.sid = self.key = self.scope = self.mood = ""
+        self.sample = None
+        self.playing = False
+
+    def suspend(self):
+        """暂停计时，令正在等待模型的排歌请求失效，不伪造离房事件。"""
+        if self.playing:
+            self.serial += 1
+        self.playing = False
         self.sample = None
 
     def spawn(self, name, func, *args):
@@ -110,14 +126,17 @@ class Companion:
         p = self.p
         owner = p._owner
         if not owner or presence.get("unknown"):
-            self.sample = None
+            self.suspend()
             return
         t = time.monotonic() if now is None else now
         peer = str((presence.get("partner") or {}).get("userId") or "")
         sid = str(snap.get("songId") or "")
         if snap.get("hostUnknown"):
             sid = ""
-        playing = bool(sid and snap.get("playStatus") == "PLAY")
+        playing = bool(peer and sid and snap.get("playStatus") == "PLAY")
+        if not playing:
+            self.suspend()
+        self.playing = playing
         label = title_of(snap.get("song") or {}) or sid
         changed = peer != self.peer
         new_song = bool(sid and (changed or self.sid != sid))
@@ -168,9 +187,32 @@ class Companion:
                 self.last_sync = t
                 self.spawn("同步歌单", self.sync_playlist, self.key)
 
+    async def _load_book(self, key):
+        """读失败、损坏和首次访问有不同含义。不要就地修改 KV 缓存。"""
+        try:
+            book = await self.p.get_kv_data(key, {})
+            if not isinstance(book, dict):
+                raise ValueError("invalid book")
+            return deepcopy(book)
+        except Exception as exc:
+            logger.warning("[netease] 共同记忆读取失败，本轮不写入：%s", type(exc).__name__)
+            return None
+
+    async def _save_book(self, key, book):
+        try:
+            if await self.p.put_kv_data(key, book) is False:
+                raise OSError("write failed")
+            return True
+        except Exception as exc:
+            logger.warning("[netease] 共同记忆未保存：%s", type(exc).__name__)
+            return False
+
     async def record(self, t, sid, label, snap):
         p = self.p
-        book = await p._kv_get(self.key, {})
+        book = await self._load_book(self.key)
+        if book is None:
+            self.sample = None
+            return
         day = date.today().isoformat()
         daily = book.setdefault("days", {})
         row = daily.setdefault(day, {"plays": 0, "seconds": 0})
@@ -187,7 +229,13 @@ class Companion:
         if contiguous:
             # 只计连续两次共同播放之间的时间，不把暂停、掉线或跨重启的间隔算进去。
             delta = gap if switched or replay else max(0, min(gap, pos - old[2]))
-            row["seconds"] += delta
+            today_seconds = delta
+            if old[5] != day and old[5] in daily:
+                now = datetime.now()
+                midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                today_seconds = min(delta, (now - midnight).total_seconds())
+                daily[old[5]]["seconds"] += delta - today_seconds
+            row["seconds"] += today_seconds
             book["seconds"] = book.get("seconds", 0) + delta
             if switched and old[2] + gap < min(45, (old[3] or 180) / 2):
                 prev = prefs.setdefault(old[1], {"title": old[4]})
@@ -199,10 +247,17 @@ class Companion:
             recent.append({"id": sid, "title": label, "day": day})
             book["recent"] = recent[-100:]
             book["last"] = stamp
-        self.sample = (t, sid, pos, float(snap.get("duration") or 0), label)
+        elif recent and recent[-1]["id"] == sid and recent[-1]["day"] < day:
+            # 同一轮播放跨日，不重复追加历史或增加总次数。
+            recent[-1]["lastDay"] = day
+            if not row["plays"]:
+                row["continued"] = True
         book["days"] = {k: daily[k] for k in sorted(daily)[-8:]}
         book["prefs"] = dict(list(prefs.items())[-300:])
-        await p._kv_set(self.key, book)
+        if await self._save_book(self.key, book):
+            self.sample = (t, sid, pos, float(snap.get("duration") or 0), label, day)
+        else:
+            self.sample = None
 
     async def liked(self, event, sid, liked=True):
         if (
@@ -213,8 +268,13 @@ class Companion:
             return
         if event.unified_msg_origin != self.p._owner:
             return
+        key = self.key
         async with self.lock:
-            book = await self.p._kv_get(self.key, {})
+            if key != self.key or str(sid) != self.sid:
+                return
+            book = await self._load_book(key)
+            if book is None or key != self.key or str(sid) != self.sid:
+                return
             title = next(
                 (
                     r["title"]
@@ -226,18 +286,21 @@ class Companion:
             book.setdefault("prefs", {}).setdefault(self.sid, {"title": title})[
                 "like"
             ] = bool(liked)
-            await self.p._kv_set(self.key, book)
+            await self._save_book(key, book)
 
     async def report(self, event, action, arg=""):
         p = self.p
         if not p.client.logged_in:
             return "请先登录网易云。"
         scope = await self.owner_key(event.unified_msg_origin)
-        key = (
-            self.key
-            if self.peer and self.scope == scope
-            else await p._kv_get(scope, "")
-        )
+        try:
+            key = (
+                self.key
+                if self.peer and self.scope == scope
+                else await p.get_kv_data(scope, "")
+            )
+        except Exception:
+            return "暂时无法读取共同记忆，请稍后重试。"
         if action == "清除记忆":
             if arg.strip() != "确认":
                 return "发送 /一起听 清除记忆 确认 删除当前或上次陪听对象的本地记录。网易云歌单会保留。"
@@ -255,7 +318,9 @@ class Companion:
             return "共同记忆已关闭。"
         if action == "共同歌单":
             return await self.sync_playlist(key)
-        book = await p._kv_get(key, {}) if key else {}
+        book = await self._load_book(key) if key else {}
+        if book is None:
+            return "共同记忆读取失败，请稍后重试。"
         return summarize(book, {"日报": 1, "周报": 7}.get(action, 0))
 
     async def sync_playlist(self, key):
@@ -263,7 +328,9 @@ class Companion:
         if not key:
             return "还没有共同听过的歌曲。"
         async with self.lock:
-            book = await p.get_kv_data(key, {})
+            book = await self._load_book(key)
+            if book is None:
+                return "共同记忆读取失败，本次未同步。"
             ids = list(
                 dict.fromkeys(
                     r["id"] for r in book.get("recent", []) if r["id"].isdigit()
@@ -279,7 +346,8 @@ class Companion:
                 if not str(created.get("id") or "").isdigit():
                     return "未能确认歌单编号。"
                 pid = book["playlist"] = str(created["id"])
-                await p.put_kv_data(key, book)
+                if not await self._save_book(key, book):
+                    return "共同歌单状态保存失败，请核对网易云歌单后再试。"
             done = set(book.get("synced", []))
             todo = [i for i in ids if i not in done]
             if todo:
@@ -287,7 +355,8 @@ class Companion:
                 book["synced"] = list(dict.fromkeys(book.get("synced", []) + todo))[
                     -2000:
                 ]
-                await p.put_kv_data(key, book)
+                if not await self._save_book(key, book):
+                    return "共同歌单状态保存失败，请核对网易云歌单后再试。"
             return f"共同私密歌单 {pid} 已同步，本次新增 {len(todo)} 首。"
 
     async def generate(self, owner, prompt):
@@ -349,21 +418,44 @@ class Companion:
             await p._kv_set(budget, {"last": now, "day": today, "count": count + 1})
             await p._say_in(owner, line[:160])
 
+    async def _still_listening(self, serial, room, peer, start, snap):
+        engine = self.p.engine
+        if (
+            not self.playing or serial != self.serial or self.peer != peer
+            or engine.host_room_id != room or snap.get("hostUnknown")
+            or str(snap.get("roomId") or room) != room
+            or snap.get("playStatus") != "PLAY" or str(snap.get("songId")) != start
+            or snap.get("queueComplete") is False
+            or start not in list(map(str, snap.get("ids") or []))
+        ):
+            return False
+        live = await engine.presence(snap)
+        return bool(
+            not live.get("unknown")
+            and str((live.get("partner") or {}).get("userId") or "") == peer
+            and self.playing and serial == self.serial and engine is self.p.engine
+            and room == engine.host_room_id
+        )
+
     async def choose(self, serial, automatic):
         p = self.p
         if (
-            not self.peer
+            not self.peer or not self.playing
             or not p.engine.is_host
             or not self.sid
             or serial != self.serial
         ):
             return "请先由机器人建房，两个人一起播放后再选歌。"
-        start = self.sid
+        start, peer = self.sid, self.peer
         room = p.engine.host_room_id
-        book = await p._kv_get(self.key, {}) if p._c("memory_enabled", True) else {}
+        book = await self._load_book(self.key) if p._c("memory_enabled", True) else {}
+        if book is None:
+            return "共同记忆读取失败，未修改队列。"
         prefs = book.get("prefs", {})
         snap = await p.engine.snapshot(room)
-        ids = list(map(str, snap.get("ids", [])))
+        if not await self._still_listening(serial, room, peer, start, snap):
+            return "暂时无法确认双方正在共同播放，未选歌。"
+        ids = list(map(str, snap.get("ids") or []))
         if automatic and ids and ids[-1] != start:
             return "已有下一首，保留现有队列。"
         choices = [
@@ -403,17 +495,20 @@ class Companion:
             live.insert(live.index(start) + 1, sid)
             return live
 
+        async def can_commit(fresh):
+            return await self._still_listening(serial, room, peer, start, fresh)
+
         async with p._room_lock:
             if serial != self.serial or room != p.engine.host_room_id:
                 return "房间或歌曲已变化，已取消排队。"
-            fresh = await p.engine.snapshot(room)
-            if str(fresh.get("songId")) != start:
-                return "已经切歌，保留现有队列。"
+            if not await can_commit(await p.engine.snapshot(room)):
+                return "共同播放状态已变化，已取消排队。"
             await p.engine.host_edit_list(
                 insert,
                 lambda live: (
                     start in live and live[live.index(start) + 1 :][:1] == [sid]
                 ),
+                can_commit=can_commit,
             )
             await p._persist_host()
         return "已排到下一首：" + title_of(chosen)

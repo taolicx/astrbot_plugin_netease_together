@@ -2010,7 +2010,7 @@ class NeteaseTogetherPlugin(Star, Runtime):
 
     async def _tg_diagnose(self, event: AstrMessageEvent):
         """/一起听 诊断：把「登录 / eapi 通道 / 房间」三层分开报，省得猜。"""
-        lines = [f"网易云一起听 v2.4.0 · {sys.platform} · Python {sys.version.split()[0]}",
+        lines = [f"网易云一起听 v2.4.1 · {sys.platform} · Python {sys.version.split()[0]}",
                  card_render.self_check(),
                  "后台维护：" + ("运行中" if self._watch_task and not self._watch_task.done() else "未启动"),
                  "心跳：" + ("运行中" if self.engine._host_task and not self.engine._host_task.done() else "未启动"),
@@ -2046,18 +2046,26 @@ class NeteaseTogetherPlugin(Star, Runtime):
         try:
             current = await self.engine.current_room()
         except NcmError as exc:
-            current = {"inRoom": False, "roomId": "", "creatorId": ""}
+            current = None
             lines.append("房间状态：读取失败（{}）".format(exc))
-        if current.get("inRoom"):
+        if current and current.get("inRoom"):
             host = str(current.get("creatorId") or "") == uid
             lines.append(
                 "房间：{}  {}（房主ID {}）".format(
                     current["roomId"],
-                    "你是房主 → 用 eapi 心跳维持" if host else "你是被邀请方",
+                    ("你是房主 → 用 eapi 心跳维持" if host else "你是被邀请方")
+                    if current.get("creatorId") else "房主身份待确认",
                     current.get("creatorId") or "?",
                 )
             )
-        else:
+            chat_id = (current.get("roomInfo") or {}).get("chatRoomId")
+            if not chat_id and current["roomId"] == self.engine.host_room_id:
+                chat_id = self.engine.host_state().get("chatRoomId")
+            detected = str(chat_id or "").strip() not in ("", "0", "-1")
+            lines.append("房间聊天室：{}，未接入消息收发。".format(
+                "检测到聊天室编号" if detected else "未返回聊天室编号"
+            ))
+        elif current is not None:
             lines.append("房间：当前没有在房间里")
         lines.append(
             "本地房主状态：{}".format(

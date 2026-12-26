@@ -369,12 +369,16 @@ class Runtime:
     async def _recover(self):
         engine = self.engine
         saved = getattr(engine, "_lost_room", {})
-        if not saved.get("creatorId") or saved["creatorId"] != await engine.my_uid():
+        if not saved.get("creatorId"):
+            raise NcmError("缺少已保存房间的房主信息，请在管理员私聊中确认房间。")
+        if str(saved["creatorId"]) != await engine.my_uid():
             engine._host_dead = False
             await self._forget_room()
             return
         current = await engine.current_room()
         if current["inRoom"]:
+            if not current.get("roomId") or str(current.get("creatorId") or "") in ("", "0", "-1"):
+                raise NcmError("房间身份信息不全，保留绑定，稍后重新核实。")
             if (
                 current["roomId"] != saved.get("roomId")
                 or current["creatorId"] != await engine.my_uid()
@@ -427,7 +431,7 @@ class Runtime:
                     self._notified = True
                 self._auth_check = time.monotonic() + 300
                 self._invalid = True
-                self._comp.sample = None
+                self._comp.suspend()
             else:
                 saved_uid = await self._kv_get("room_account", "")
                 if saved_uid and str(account["userId"]) != saved_uid:
@@ -461,7 +465,7 @@ class Runtime:
             current = await engine.current_room()
             if not current["inRoom"] or current["roomId"] != room:
                 self._misses += 1
-                self._comp.sample = None
+                self._comp.suspend()
                 if self._misses >= 3:
                     owner = self._owner
                     await self._forget_room()
@@ -509,7 +513,7 @@ class Runtime:
                     await self._maintenance()
                 self._failures = 0
             except Exception as exc:
-                self._comp.sample = None
+                self._comp.suspend()
                 self._failures = min(self._failures + 1, 5)
                 delay = min(180, delay * (2**self._failures))
                 logger.warning(
